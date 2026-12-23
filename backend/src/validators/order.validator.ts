@@ -1,9 +1,14 @@
 import { z } from 'zod';
 
+const breadTypeSchema = z.enum(['PAN', 'FOCACCIA']).nullable().optional();
+
 const comboSelectionSchema = z.object({
   productId: z.string().uuid(),
   productName: z.string().min(1),
   lineLabel: z.string().optional(),
+  extraPrice: z.number().min(0).max(9999).optional(),
+  isCustom: z.boolean().optional(),
+  breadType: breadTypeSchema,
 });
 
 const orderItemSchema = z.object({
@@ -11,6 +16,7 @@ const orderItemSchema = z.object({
   quantity: z.number().int().positive('Cantidad debe ser al menos 1'),
   unitPrice: z.number().positive(),
   subtotal: z.number().positive(),
+  breadType: breadTypeSchema,
   comboSelections: z.array(comboSelectionSchema).optional(),
 });
 
@@ -35,6 +41,7 @@ export const addItemsToOrderSchema = z.object({
 
 export const updateOrderItemSchema = z.object({
   quantity: z.number().int().positive('Cantidad debe ser al menos 1').optional(),
+  breadType: breadTypeSchema,
   comboSelections: z.array(comboSelectionSchema).optional(),
 });
 

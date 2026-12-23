@@ -22,7 +22,7 @@ export async function generarNotaVentaPdf(params: { receiptId?: string; orderId?
   const order = await prisma.order.findUnique({
     where: { id: receipt?.orderId || orderId || '' },
     include: {
-      items: { include: { product: true } },
+      items: { include: { product: true, comboItems: { orderBy: { createdAt: 'asc' } } } },
       payments: true,
       branch: { include: { fiscalConfig: true } },
       table: true,
@@ -148,12 +148,27 @@ export async function generarNotaVentaPdf(params: { receiptId?: string; orderId?
         doc.addPage();
         y = 48;
       }
-      doc.fill(gray);
+      doc.fill(gray).font('Helvetica').fontSize(9);
+      const bread = item.breadType === 'FOCACCIA' ? ' (Focaccia)' : item.breadType === 'PAN' ? ' (Pan)' : '';
       doc.text(String(item.quantity), 54, y, { width: 40 });
-      doc.text(item.product?.name || 'Producto', 95, y, { width: 250 });
+      doc.text(`${item.product?.name || 'Producto'}${bread}`, 95, y, { width: 250 });
       doc.text(`$${Number(item.unitPrice).toFixed(2)}`, 355, y, { width: 70, align: 'right' });
       doc.text(`$${subtotal.toFixed(2)}`, 440, y, { width: 70, align: 'right' });
       y += 16;
+
+      // Detalle de selecciones del combo (incluye cambios, pan/focaccia y adicional)
+      for (const c of item.comboItems || []) {
+        if (y > doc.page.height - 100) {
+          doc.addPage();
+          y = 48;
+        }
+        const cBread = c.breadType === 'FOCACCIA' ? ' (Focaccia)' : c.breadType === 'PAN' ? ' (Pan)' : '';
+        const extra = Number(c.extraPrice || 0);
+        const detail = `${c.isCustom ? 'Cambio: ' : ''}${c.productName}${cBread}${extra > 0 ? ` (+$${extra.toFixed(2)})` : ''}${c.lineLabel ? ` — ${c.lineLabel}` : ''}`;
+        doc.fill(lightGray).font('Helvetica').fontSize(8);
+        doc.text(`- ${detail}`, 103, y, { width: 390 });
+        y += 12;
+      }
     });
 
     // ===== Totales =====

@@ -1,9 +1,19 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useBranch } from '@/contexts/BranchContext';
 import { api } from '@/services/api';
+import { getBreadLabel } from '@/lib/utils';
 import toast from 'react-hot-toast';
 import { Clock, ChefHat, Loader2, CheckCircle, BellRing, Pencil, Trash2, Minus, Plus, Layers, X } from 'lucide-react';
-import type { KitchenSend, KitchenSendItem, ComboLine, ApiResponse } from '@/types';
+import type { KitchenSend, KitchenSendItem, ComboLine, ComboProduct, ApiResponse, BreadType } from '@/types';
+
+interface EditComboSelection {
+  productId: string;
+  productName: string;
+  extraPrice: number;
+  isCustom: boolean;
+  breadType: BreadType | null;
+  breadOption: boolean;
+}
 
 /**
  * Campana de cocina.
@@ -226,7 +236,37 @@ export default function KitchenPage() {
     return () => clearInterval(interval);
   }, [fetchSends]);
 
+  const [noteSavingId, setNoteSavingId] = useState<string | null>(null);
+  const [readyLoadingId, setReadyLoadingId] = useState<string | null>(null);
+
+  const markNoteRead = async (send: KitchenSend) => {
+    if (send.noteReadAt || noteSavingId) return;
+    setNoteSavingId(send.id);
+    try {
+      mutationRef.current++; // invalida respuestas de polling lanzadas antes
+      const res = await api.patch<ApiResponse<KitchenSend>>(`/orders/kitchen/${send.id}/note-read`);
+      if (res.success && res.data) {
+        const noteReadAt = res.data.noteReadAt || new Date().toISOString();
+        mutationRef.current++; // invalida polls lanzados DURANTE el patch
+        setSends(prev => prev.map(s => s.id === send.id ? { ...s, noteReadAt } : s));
+        toast.success('Nota marcada como leída');
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error al marcar la nota');
+    } finally {
+      setNoteSavingId(null);
+    }
+  };
+
+  const canMarkReady = (send: KitchenSend) => !send.order?.notes?.trim() || Boolean(send.noteReadAt);
+
   const markReady = async (sendId: string) => {
+    const current = sends.find(s => s.id === sendId);
+    if (current && !canMarkReady(current)) {
+      toast.error('Primero marca la nota como leída');
+      return;
+    }
+    setReadyLoadingId(sendId);
     mutationRef.current++; // invalida respuestas de polling lanzadas antes
     try {
       const res = await api.patch<ApiResponse<KitchenSend>>(`/orders/kitchen/${sendId}/ready`);
@@ -239,6 +279,8 @@ export default function KitchenPage() {
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Error');
+    } finally {
+      setReadyLoadingId(null);
     }
   };
 
@@ -246,7 +288,7 @@ export default function KitchenPage() {
   const [editingItem, setEditingItem] = useState<{ send: KitchenSend; item: KitchenSendItem } | null>(null);
   const [editQty, setEditQty] = useState(1);
   const [editLines, setEditLines] = useState<ComboLine[]>([]);
-  const [editSelections, setEditSelections] = useState<Record<string, string[]>>({});
+  const [editSelections, setEditSelections] = useState<Record<string, EditComboSelection[]>>({});
   const [editLoading, setEditLoading] = useState(false);
   // Confirmación de eliminación (modal)
   const [confirmDelete, setConfirmDelete] = useState<{ send: KitchenSend; item: KitchenSendItem } | null>(null);
@@ -262,11 +304,20 @@ export default function KitchenPage() {
         const res = await api.get<ApiResponse<ComboLine[]>>(`/categories/${item.product.categoryId}/combos`);
         if (res.success && res.data) {
           setEditLines(res.data);
-          const init: Record<string, string[]> = {};
+          const init: Record<string, EditComboSelection[]> = {};
           res.data.forEach(line => {
-            init[line.id] = (item.comboItems || [])
-              .filter(c => c.lineLabel === line.label)
-              .map(c => c.productId);
+            const existing = (item.comboItems || []).filter(c => c.lineLabel === line.label);
+            init[line.id] = existing.map(c => {
+              const option = line.comboLineProducts?.find(clp => clp.productId === c.productId)?.product;
+              return {
+                productId: c.productId,
+                productName: c.productName,
+                extraPrice: Number(c.extraPrice || 0),
+                isCustom: Boolean(c.isCustom) || !option,
+                breadType: (c.breadType as BreadType | null) ?? null,
+                breadOption: Boolean(option?.breadOption) || Boolean(c.breadType),
+              };
+            });
           });
           setEditSelections(init);
         }
@@ -276,18 +327,39 @@ export default function KitchenPage() {
     }
   };
 
-  const toggleEditSelection = (lineId: string, productId: string, maxSelect: number) => {
+  const toggleEditSelection = (line: ComboLine, product: ComboProduct) => {
     setEditSelections(prev => {
-      const current = prev[lineId] || [];
-      if (current.includes(productId)) {
-        return { ...prev, [lineId]: current.filter(id => id !== productId) };
+      const current = prev[line.id] || [];
+      const exists = current.some(s => s.productId === product.id);
+      if (exists) {
+        return { ...prev, [line.id]: current.filter(s => s.productId !== product.id) };
       }
-      if (current.length >= maxSelect) {
-        toast.error(`Máximo ${maxSelect} selecciones`);
+      if (current.length >= line.maxSelect) {
+        toast.error(`Máximo ${line.maxSelect} selecciones`);
         return prev;
       }
-      return { ...prev, [lineId]: [...current, productId] };
+      return {
+        ...prev,
+        [line.id]: [
+          ...current,
+          {
+            productId: product.id,
+            productName: product.name,
+            extraPrice: 0,
+            isCustom: false,
+            breadType: product.breadOption ? 'PAN' : null,
+            breadOption: Boolean(product.breadOption),
+          },
+        ],
+      };
     });
+  };
+
+  const removeEditSelection = (lineId: string, productId: string) => {
+    setEditSelections(prev => ({
+      ...prev,
+      [lineId]: (prev[lineId] || []).filter(s => s.productId !== productId),
+    }));
   };
 
   const saveEditItem = async () => {
@@ -306,11 +378,24 @@ export default function KitchenPage() {
         return;
       }
     }
-    const selections: Array<{ productId: string; productName: string; lineLabel: string }> = [];
+    const selections: Array<{
+      productId: string;
+      productName: string;
+      lineLabel: string;
+      extraPrice: number;
+      isCustom: boolean;
+      breadType: BreadType | null;
+    }> = [];
     for (const line of editLines) {
-      for (const pid of editSelections[line.id] || []) {
-        const lp = line.comboLineProducts?.find(clp => clp.productId === pid)?.product;
-        if (lp) selections.push({ productId: lp.id, productName: lp.name, lineLabel: line.label });
+      for (const sel of editSelections[line.id] || []) {
+        selections.push({
+          productId: sel.productId,
+          productName: sel.productName,
+          lineLabel: line.label,
+          extraPrice: sel.extraPrice,
+          isCustom: sel.isCustom,
+          breadType: sel.breadType,
+        });
       }
     }
     setEditLoading(true);
@@ -419,10 +504,15 @@ export default function KitchenPage() {
         </div>
       ) : (
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {sends.map((send) => (
+          {sends.map((send) => {
+            const noteText = send.order?.notes?.trim() || '';
+            const hasNote = noteText.length > 0;
+            const noteRead = Boolean(send.noteReadAt);
+            const readyDisabled = hasNote && !noteRead;
+            return (
             <div key={send.id} className="card overflow-hidden hover:shadow-md hover:shadow-cocoa-900/10 transition-all duration-200 hover:-translate-y-0.5">
               {/* Header tipo ticket */}
-              <div className="border-b border-milk-200/70 bg-gradient-to-r from-cocoa-900 to-cocoa-800 px-4 py-3">
+              <div className={hasNote && !noteRead ? 'border-b-2 border-amber-400 bg-gradient-to-r from-cocoa-900 to-cocoa-800 px-4 py-3' : 'border-b border-milk-200/70 bg-gradient-to-r from-cocoa-900 to-cocoa-800 px-4 py-3'}>
                 <div className="flex items-center justify-between">
                   <div>
                     <p className="font-bold text-milk-50 text-2xl">{send.order?.table?.name || 'Para llevar'}</p>
@@ -433,13 +523,48 @@ export default function KitchenPage() {
                   </div>
                 </div>
               </div>
+              {/* NOTA PRIMERO: debe marcarse como leída para poder marcar el pedido como listo */}
+              {hasNote && (
+                <div className="px-4 pt-3">
+                  <label
+                    className={`flex items-start gap-2.5 rounded-xl border-2 px-3 py-2.5 cursor-pointer transition-colors ${
+                      noteRead
+                        ? 'border-emerald-300 bg-emerald-50 cursor-default'
+                        : 'border-amber-400 bg-amber-50 shadow-sm animate-pulse'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={noteRead}
+                      disabled={noteRead || noteSavingId === send.id}
+                      onChange={() => markNoteRead(send)}
+                      className="mt-0.5 h-5 w-5 shrink-0 rounded border-amber-500 text-amber-600 focus:ring-amber-500 cursor-pointer disabled:cursor-default"
+                    />
+                    <div className="flex-1 min-w-0">
+                      <p className={`text-[11px] font-bold uppercase tracking-wide ${noteRead ? 'text-emerald-700' : 'text-amber-800'}`}>
+                        {noteRead ? '✓ Nota leída' : 'Nota para cocina — marcar como leída'}
+                      </p>
+                      <p className={`text-base font-semibold leading-snug break-words whitespace-pre-wrap ${noteRead ? 'text-emerald-900' : 'text-amber-900'}`}>
+                        {noteText}
+                      </p>
+                    </div>
+                  </label>
+                </div>
+              )}
               {/* Items */}
               <div className="px-4 py-3 space-y-2">
                 {send.items.map(item => (
                   <div key={item.id} className="space-y-1">
                     <div className="flex items-center gap-2.5">
                       <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-cocoa-500 to-cocoa-700 text-sm font-bold text-milk-50 shadow-sm">{item.quantity}</span>
-                      <span className="text-xl font-medium leading-tight text-cocoa-800 flex-1 min-w-0 break-words">{item.product?.name || 'Producto'}</span>
+                      <span className="text-xl font-medium leading-tight text-cocoa-800 flex-1 min-w-0 break-words">
+                        {item.product?.name || 'Producto'}
+                        {item.breadType && (
+                          <span className="ml-1.5 inline-flex align-middle items-center rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-800">
+                            {getBreadLabel(item.breadType)}
+                          </span>
+                        )}
+                      </span>
                       <button
                         onClick={() => openEditItem(send, item)}
                         className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-milk-100 text-cocoa-500 hover:bg-milk-200 hover:text-cocoa-700 transition-colors"
@@ -459,9 +584,22 @@ export default function KitchenPage() {
                     {item.comboItems && item.comboItems.length > 0 && (
                       <div className="space-y-1.5 border-l-2 border-milk-300 ml-4 pl-3 mt-1.5">
                         {item.comboItems.map(ci => (
-                          <div key={ci.id} className="flex items-center gap-2">
+                          <div key={ci.id} className="flex flex-wrap items-center gap-1.5">
                             <span className="flex h-6 w-6 items-center justify-center rounded-md bg-gradient-to-br from-milk-400 to-milk-500 text-xs font-bold text-cocoa-900 shadow-sm">{ci.quantity}</span>
+                            {ci.isCustom && (
+                              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold uppercase text-amber-800">Cambio</span>
+                            )}
                             <span className="text-base text-cocoa-600 font-medium">{ci.productName}</span>
+                            {ci.breadType && (
+                              <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800">
+                                {getBreadLabel(ci.breadType)}
+                              </span>
+                            )}
+                            {Number(ci.extraPrice || 0) > 0 && (
+                              <span className="rounded-full bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700">
+                                +${Number(ci.extraPrice).toFixed(2)}
+                              </span>
+                            )}
                             {ci.lineLabel && (
                               <span className="text-xs text-cocoa-300 ml-auto italic">{ci.lineLabel}</span>
                             )}
@@ -472,18 +610,23 @@ export default function KitchenPage() {
                   </div>
                 ))}
               </div>
-              {send.order?.notes && (
-                <div className="mx-4 mb-2 rounded-lg bg-amber-50 border border-amber-200/60 px-3 py-2">
-                  <p className="text-base text-amber-700"><span className="font-semibold">Nota:</span> {send.order.notes}</p>
-                </div>
-              )}
               <div className="border-t border-milk-200/70 px-4 py-3 bg-milk-50/50">
-                <button onClick={() => markReady(send.id)} className="btn-success w-full py-2.5 text-base">
-                  <CheckCircle size={18} /> Marcar como Listo
+                {readyDisabled && (
+                  <p className="mb-2 text-center text-xs font-semibold text-amber-700">
+                    Marca la nota como leída para poder marcar como listo
+                  </p>
+                )}
+                <button
+                  onClick={() => markReady(send.id)}
+                  disabled={readyDisabled || readyLoadingId === send.id}
+                  className="btn-success w-full py-2.5 text-base disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <CheckCircle size={18} /> {readyLoadingId === send.id ? 'Marcando...' : 'Marcar como Listo'}
                 </button>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -533,15 +676,35 @@ export default function KitchenPage() {
                             : `Min ${line.minSelect} · Max ${line.maxSelect}`}
                         </span>
                       </div>
+                      {(editSelections[line.id] || []).length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {(editSelections[line.id] || []).map(sel => (
+                            <span key={sel.productId} className="inline-flex items-center gap-1.5 rounded-full bg-cocoa-100 px-2.5 py-1 text-[11px] font-medium text-cocoa-700">
+                              {sel.isCustom && <span className="rounded bg-amber-200 px-1 py-0.5 text-[9px] font-bold uppercase text-amber-900">Cambio</span>}
+                              {sel.productName}
+                              {sel.breadType && <span className="text-amber-700">({getBreadLabel(sel.breadType)})</span>}
+                              {sel.extraPrice > 0 && <span className="font-bold text-emerald-700">+${Number(sel.extraPrice).toFixed(2)}</span>}
+                              <button
+                                type="button"
+                                onClick={() => removeEditSelection(line.id, sel.productId)}
+                                className="rounded-full p-0.5 text-cocoa-400 hover:bg-white hover:text-red-500"
+                                title="Quitar"
+                              >
+                                <X size={12} />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
                       <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                         {(line.comboLineProducts || []).map(clp => {
                           const opt = clp.product;
-                          const isSelected = (editSelections[line.id] || []).includes(opt.id);
+                          const isSelected = (editSelections[line.id] || []).some(s => s.productId === opt.id);
                           return (
                             <button
                               key={opt.id}
                               type="button"
-                              onClick={() => toggleEditSelection(line.id, opt.id, line.maxSelect)}
+                              onClick={() => toggleEditSelection(line, opt)}
                               className={`relative flex items-center gap-2 rounded-xl border-2 px-3 py-2.5 text-left transition-all duration-150 ${
                                 isSelected
                                   ? 'border-cocoa-500 bg-cocoa-50 shadow-md shadow-cocoa-500/20'

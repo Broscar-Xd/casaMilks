@@ -10,6 +10,148 @@ import { startOfEcuadorDay, endOfEcuadorDay } from '../utils/date';
 /** Opciones de transacción para Prisma: eleva timeout a 20s y maxWait a 5s para evitar abortos por latencia de red */
 const TX_OPTIONS = { maxWait: 5000, timeout: 20000 } as const;
 
+/** Recargo fijo por elegir focaccia en un sánduche (simple o dentro de combo). */
+const FOCACCIA_EXTRA = 1;
+
+type BreadType = 'PAN' | 'FOCACCIA';
+
+type ComboSelectionInput = {
+  productId: string;
+  productName: string;
+  lineLabel?: string;
+  extraPrice?: number;
+  isCustom?: boolean;
+  breadType?: BreadType | null;
+};
+
+type ResolvedComboSelection = {
+  productId: string;
+  productName: string;
+  lineLabel?: string;
+  extraPrice: number;
+  isCustom: boolean;
+  breadType: BreadType | null;
+};
+
+type OrderItemInput = {
+  productId: string;
+  quantity: number;
+  unitPrice: number;
+  subtotal: number;
+  breadType?: BreadType | null;
+  comboSelections?: ComboSelectionInput[];
+};
+
+type ResolvedOrderItem = Omit<OrderItemInput, 'unitPrice' | 'subtotal' | 'breadType' | 'comboSelections'> & {
+  unitPrice: number;
+  subtotal: number;
+  breadType: BreadType | null;
+  comboSelections?: ResolvedComboSelection[];
+};
+
+type PricingProduct = {
+  id: string;
+  name: string;
+  price: unknown;
+  breadOption: boolean;
+  category: { isCombo: boolean } | null;
+};
+
+const roundMoney = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+
+async function fetchProductsForPricing(ids: string[]): Promise<Map<string, PricingProduct>> {
+  const uniqueIds = [...new Set(ids)];
+  if (uniqueIds.length === 0) return new Map();
+  const products = await prisma.product.findMany({
+    where: { id: { in: uniqueIds } },
+    select: {
+      id: true,
+      name: true,
+      price: true,
+      breadOption: true,
+      category: { select: { isCombo: true } },
+    },
+  });
+  return new Map(products.map((p) => [p.id, p]));
+}
+
+function resolveComboSelections(
+  selections: ComboSelectionInput[] | undefined,
+  productMap: Map<string, PricingProduct>
+): ResolvedComboSelection[] {
+  if (!selections || selections.length === 0) return [];
+  return selections.map((sel) => {
+    const product = productMap.get(sel.productId);
+    if (!product) throw new AppError('Producto del combo no encontrado', 404);
+    if (product.category?.isCombo) {
+      throw new AppError(`El producto "${product.name}" es un combo y no puede seleccionarse dentro de otro combo`);
+    }
+    const extraPrice = roundMoney(Number(sel.extraPrice || 0));
+    if (!Number.isFinite(extraPrice) || extraPrice < 0) {
+      throw new AppError('El valor adicional no puede ser negativo');
+    }
+    const breadType = sel.breadType ?? null;
+    if (breadType && !product.breadOption) {
+      throw new AppError(`El producto "${product.name}" no permite elegir pan o focaccia`);
+    }
+    return {
+      productId: product.id,
+      productName: product.name,
+      lineLabel: sel.lineLabel,
+      extraPrice,
+      isCustom: Boolean(sel.isCustom) || extraPrice > 0,
+      breadType,
+    };
+  });
+}
+
+function comboSelectionsExtra(selections: Array<{ extraPrice?: unknown; breadType?: string | null }>): number {
+  return roundMoney(
+    selections.reduce(
+      (sum, sel) => sum + Number(sel.extraPrice || 0) + (sel.breadType === 'FOCACCIA' ? FOCACCIA_EXTRA : 0),
+      0
+    )
+  );
+}
+
+/** Recalcula precios de los items en el servidor a partir del catálogo actual. */
+async function resolveOrderItems(items: OrderItemInput[]): Promise<ResolvedOrderItem[]> {
+  const ids = items.flatMap((i) => [i.productId, ...(i.comboSelections || []).map((s) => s.productId)]);
+  const productMap = await fetchProductsForPricing(ids);
+
+  return items.map((item) => {
+    const product = productMap.get(item.productId);
+    if (!product) throw new AppError('Producto no encontrado', 404);
+
+    const isCombo = Boolean(product.category?.isCombo);
+    if (isCombo) {
+      const comboSelections = resolveComboSelections(item.comboSelections, productMap);
+      const unitPrice = roundMoney(Number(product.price) + comboSelectionsExtra(comboSelections));
+      return {
+        productId: item.productId,
+        quantity: item.quantity,
+        unitPrice,
+        subtotal: roundMoney(unitPrice * item.quantity),
+        breadType: null,
+        comboSelections,
+      };
+    }
+
+    const breadType = item.breadType ?? null;
+    if (breadType && !product.breadOption) {
+      throw new AppError(`El producto "${product.name}" no permite elegir pan o focaccia`);
+    }
+    const unitPrice = roundMoney(Number(product.price) + (breadType === 'FOCACCIA' ? FOCACCIA_EXTRA : 0));
+    return {
+      productId: item.productId,
+      quantity: item.quantity,
+      unitPrice,
+      subtotal: roundMoney(unitPrice * item.quantity),
+      breadType,
+    };
+  });
+}
+
 export const orderService = {
   getById: async (id: string) => {
     const order = await orderRepository.findById(id);
@@ -41,7 +183,8 @@ export const orderService = {
    * Crea un pedido para llevar (sin mesa). Solo requiere nombre de cliente.
    */
   createTakeout: async (input: CreateTakeoutOrderInput, userId: string) => {
-    const total = input.items.reduce((s, i) => s + Number(i.subtotal), 0);
+    const resolvedItems = await resolveOrderItems(input.items);
+    const total = resolvedItems.reduce((s, i) => s + i.subtotal, 0);
     const order = await prisma.order.create({
       data: {
         branchId: input.branchId,
@@ -54,26 +197,28 @@ export const orderService = {
     });
     // createManyAndReturn preserva el orden de entrada (clave para mapear combos)
     const orderItems = await prisma.orderItem.createManyAndReturn({
-      data: input.items.map(i => ({
+      data: resolvedItems.map(i => ({
         orderId: order.id,
         productId: i.productId,
         quantity: i.quantity,
         unitPrice: i.unitPrice,
         subtotal: i.subtotal,
+        breadType: i.breadType,
         sentToKitchen: false,
       })),
     });
 
     // Crear combos y enviar a cocina en paralelo
     await Promise.all([
-      createOrderItemCombos(order.id, input.items, orderItems),
-      sendToKitchen(order.id, input.items, orderItems),
+      createOrderItemCombos(order.id, resolvedItems, orderItems),
+      sendToKitchen(order.id, resolvedItems, orderItems),
     ]);
 
     return orderRepository.findById(order.id);
   },
 
   create: async (input: CreateTableOrderInput, userId: string) => {
+    const resolvedItems = await resolveOrderItems(input.items);
     // Crear la orden (valida atómicamente la mesa, previene órdenes dobles y marca OCCUPIED en la misma transacción)
     const { order, items: orderItems } = await orderRepository.create({
       branchId: input.branchId,
@@ -81,13 +226,13 @@ export const orderService = {
       userId,
       customerName: input.customerName,
       notes: input.notes,
-      items: input.items,
+      items: resolvedItems,
     });
 
     // Crear combos y enviar a cocina en paralelo
     await Promise.all([
-      createOrderItemCombos(order.id, input.items, orderItems),
-      sendToKitchen(order.id, input.items, orderItems),
+      createOrderItemCombos(order.id, resolvedItems, orderItems),
+      sendToKitchen(order.id, resolvedItems, orderItems),
     ]);
 
     return orderRepository.findById(order.id);
@@ -105,21 +250,45 @@ export const orderService = {
     if (!order) throw new AppError('Pedido no encontrado', 404);
     if (order.status !== 'OPEN') throw new AppError('El pedido ya está cerrado');
 
-    const createdItems = await orderRepository.addItems(orderId, input.items);
+    const resolvedItems = await resolveOrderItems(input.items);
+    const createdItems = await orderRepository.addItems(orderId, resolvedItems);
 
     // Crear combos y enviar a cocina en paralelo
     await Promise.all([
-      createOrderItemCombos(orderId, input.items, createdItems),
-      sendToKitchen(orderId, input.items, createdItems),
+      createOrderItemCombos(orderId, resolvedItems, createdItems),
+      sendToKitchen(orderId, resolvedItems, createdItems),
     ]);
 
     return orderRepository.findById(orderId);
   },
 
   /**
+   * Marca como leída la nota de un envío de cocina.
+   */
+  markKitchenNoteRead: async (sendId: string) => {
+    const send = await prisma.kitchenSend.findUnique({
+      where: { id: sendId },
+      include: { order: { select: { notes: true } } },
+    });
+    if (!send) throw new AppError('Envío de cocina no encontrado', 404);
+    if (!send.order.notes?.trim()) throw new AppError('El pedido no tiene nota para marcar como leída');
+    if (send.noteReadAt) return send;
+    return orderRepository.markKitchenNoteRead(sendId);
+  },
+
+  /**
    * Marca un envío de cocina como listo.
+   * Si el pedido tiene nota, exige que la nota haya sido marcada como leída.
    */
   markKitchenReady: async (sendId: string) => {
+    const send = await prisma.kitchenSend.findUnique({
+      where: { id: sendId },
+      include: { order: { select: { notes: true } } },
+    });
+    if (!send) throw new AppError('Envío de cocina no encontrado', 404);
+    if (send.order.notes?.trim() && !send.noteReadAt) {
+      throw new AppError('Debes marcar la nota de cocina como leída antes de marcar el pedido como listo');
+    }
     return orderRepository.markKitchenSendReady(sendId);
   },
 
@@ -134,7 +303,30 @@ export const orderService = {
         id: true,
         status: true,
         items: {
-          select: { id: true, quantity: true, unitPrice: true },
+          select: {
+            id: true,
+            quantity: true,
+            unitPrice: true,
+            breadType: true,
+            product: {
+              select: {
+                id: true,
+                name: true,
+                breadOption: true,
+                category: { select: { isCombo: true } },
+              },
+            },
+            comboItems: {
+              select: {
+                productId: true,
+                productName: true,
+                extraPrice: true,
+                isCustom: true,
+                breadType: true,
+                lineLabel: true,
+              },
+            },
+          },
         },
       },
     });
@@ -151,25 +343,56 @@ export const orderService = {
     }
     if (!item) throw new AppError('Producto no encontrado', 404);
 
+    const isCombo = Boolean(item.product?.category?.isCombo);
     const quantity = input.quantity ?? item.quantity;
-    const newSubtotal = Number(item.unitPrice) * quantity;
+    let newUnitPrice = Number(item.unitPrice);
+    let newBreadType: string | null = item.breadType ?? null;
+    let resolvedSelections: ResolvedComboSelection[] | undefined;
+
+    if (input.comboSelections) {
+      const productMap = await fetchProductsForPricing(input.comboSelections.map(s => s.productId));
+      resolvedSelections = resolveComboSelections(input.comboSelections, productMap);
+      const oldExtras = comboSelectionsExtra(item.comboItems || []);
+      const newExtras = comboSelectionsExtra(resolvedSelections);
+      // Se conserva el precio base histórico del item y solo se ajusta la diferencia de extras.
+      newUnitPrice = roundMoney(newUnitPrice - oldExtras + newExtras);
+    } else if (input.breadType !== undefined && !isCombo) {
+      const breadType = input.breadType ?? null;
+      if (breadType && !item.product?.breadOption) {
+        throw new AppError(`El producto "${item.product?.name || 'Producto'}" no permite elegir pan o focaccia`);
+      }
+      const oldBreadExtra = item.breadType === 'FOCACCIA' ? FOCACCIA_EXTRA : 0;
+      const newBreadExtra = breadType === 'FOCACCIA' ? FOCACCIA_EXTRA : 0;
+      newUnitPrice = roundMoney(Number(item.unitPrice) - oldBreadExtra + newBreadExtra);
+      newBreadType = breadType;
+    }
+
+    const newSubtotal = roundMoney(newUnitPrice * quantity);
 
     await prisma.$transaction(async (tx) => {
       await tx.orderItem.update({
         where: { id: item.id },
-        data: { quantity, subtotal: newSubtotal },
+        data: {
+          quantity,
+          unitPrice: newUnitPrice,
+          subtotal: newSubtotal,
+          ...(!isCombo && input.breadType !== undefined ? { breadType: newBreadType } : {}),
+        },
       });
 
-      if (input.comboSelections) {
+      if (resolvedSelections) {
         await tx.orderItemCombo.deleteMany({ where: { orderItemId: item.id } });
-        if (input.comboSelections.length > 0) {
+        if (resolvedSelections.length > 0) {
           await tx.orderItemCombo.createMany({
-            data: input.comboSelections.map(sel => ({
+            data: resolvedSelections.map(sel => ({
               orderItemId: item.id,
               productId: sel.productId,
               productName: sel.productName,
               quantity,
               lineLabel: sel.lineLabel || null,
+              extraPrice: sel.extraPrice,
+              isCustom: sel.isCustom,
+              breadType: sel.breadType,
             })),
           });
         }
@@ -190,7 +413,8 @@ export const orderService = {
     // Sincronizar cocina (envíos PENDING) fuera de la transacción principal
     await orderRepository.syncKitchenItem(orderId, item.id, {
       quantity,
-      ...(input.comboSelections ? { comboSelections: input.comboSelections } : {}),
+      ...(resolvedSelections ? { comboSelections: resolvedSelections } : {}),
+      ...(!isCombo && input.breadType !== undefined ? { breadType: newBreadType } : {}),
     });
 
     return orderRepository.findById(orderId);
@@ -453,7 +677,7 @@ async function deductInventory(orderId: string, branchId: string) {
  * orden de entrada), mapea por índice — así cada instancia de un mismo combo
  * recibe SUS propias selecciones.
  */
-async function createOrderItemCombos(orderId: string, items: Array<{ productId: string; quantity: number; comboSelections?: Array<{ productId: string; productName: string; lineLabel?: string }> }>, createdItems?: Array<{ id: string; productId: string }>) {
+async function createOrderItemCombos(orderId: string, items: Array<{ productId: string; quantity: number; comboSelections?: ResolvedComboSelection[] }>, createdItems?: Array<{ id: string; productId: string }>) {
   const itemsWithCombos = items.filter(i => i.comboSelections && i.comboSelections.length > 0);
   if (itemsWithCombos.length === 0) return;
 
@@ -470,6 +694,9 @@ async function createOrderItemCombos(orderId: string, items: Array<{ productId: 
     productName: string;
     quantity: number;
     lineLabel: string | null;
+    extraPrice: number;
+    isCustom: boolean;
+    breadType: string | null;
   }> = [];
 
   for (let idx = 0; idx < items.length; idx++) {
@@ -490,6 +717,9 @@ async function createOrderItemCombos(orderId: string, items: Array<{ productId: 
         // Si el desayuno/combo va xN, cada selección también va xN
         quantity: inputItem.quantity,
         lineLabel: sel.lineLabel || null,
+        extraPrice: sel.extraPrice,
+        isCustom: sel.isCustom,
+        breadType: sel.breadType,
       });
     }
   }
@@ -507,7 +737,7 @@ async function createOrderItemCombos(orderId: string, items: Array<{ productId: 
  * nuevos se agregan a ESE envío para no confundir a la cocina con tarjetas
  * duplicadas. Solo si el envío anterior fue marcado como listo se crea uno nuevo.
  */
-async function sendToKitchen(orderId: string, items: Array<{ productId: string; quantity: number; comboSelections?: Array<{ productId: string; productName: string; lineLabel?: string }> }>, createdItems?: Array<{ id: string; productId: string }>) {
+async function sendToKitchen(orderId: string, items: Array<{ productId: string; quantity: number; breadType?: BreadType | null; comboSelections?: ResolvedComboSelection[] }>, createdItems?: Array<{ id: string; productId: string }>) {
   // Consultar en paralelo los productos y la existencia de envíos pendientes
   const [products, pending] = await Promise.all([
     prisma.product.findMany({
@@ -520,12 +750,13 @@ async function sendToKitchen(orderId: string, items: Array<{ productId: string; 
   const prepMap = new Map(products.map(p => [p.id, p.requiresPreparation]));
   // Cada item lleva sus propias selecciones de combo, así la cocina las
   // renderiza anidadas debajo de su combo padre.
-  const kitchenItems: Array<{ productId: string; quantity: number; orderItemId?: string; comboSelections?: Array<{ productId: string; productName: string; quantity?: number; lineLabel?: string | null }> }> = [];
+  const kitchenItems: Array<{ productId: string; quantity: number; orderItemId?: string; breadType?: string | null; comboSelections?: Array<{ productId: string; productName: string; quantity?: number; lineLabel?: string | null; extraPrice?: number; isCustom?: boolean; breadType?: BreadType | null }> }> = [];
   items.forEach((i, idx) => {
     if (prepMap.get(i.productId) === false) return;
     kitchenItems.push({
       productId: i.productId,
       quantity: i.quantity,
+      breadType: i.breadType ?? null,
       // Vincular con el OrderItem para poder sincronizar ediciones
       ...(createdItems?.[idx]?.id ? { orderItemId: createdItems[idx].id } : {}),
       ...(i.comboSelections && i.comboSelections.length > 0

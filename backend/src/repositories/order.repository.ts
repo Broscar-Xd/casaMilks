@@ -8,7 +8,16 @@ type KitchenSendInputItem = {
   productId: string;
   quantity: number;
   orderItemId?: string | null;
-  comboSelections?: Array<{ productId: string; productName: string; quantity?: number; lineLabel?: string | null }>;
+  breadType?: string | null;
+  comboSelections?: Array<{
+    productId: string;
+    productName: string;
+    quantity?: number;
+    lineLabel?: string | null;
+    extraPrice?: number;
+    isCustom?: boolean;
+    breadType?: string | null;
+  }>;
 };
 
 
@@ -21,6 +30,7 @@ async function createSendItems(tx: any, sendId: string, items: KitchenSendInputI
       productId: item.productId,
       quantity: item.quantity,
       orderItemId: item.orderItemId || null,
+      breadType: item.breadType || null,
     })),
   });
 
@@ -32,6 +42,9 @@ async function createSendItems(tx: any, sendId: string, items: KitchenSendInputI
     productName: string;
     quantity: number;
     lineLabel: string | null;
+    extraPrice: number;
+    isCustom: boolean;
+    breadType: string | null;
   }> = [];
 
   for (let idx = 0; idx < items.length; idx++) {
@@ -45,6 +58,9 @@ async function createSendItems(tx: any, sendId: string, items: KitchenSendInputI
         productName: sel.productName,
         quantity: sel.quantity || item.quantity,
         lineLabel: sel.lineLabel || null,
+        extraPrice: Number(sel.extraPrice || 0),
+        isCustom: Boolean(sel.isCustom),
+        breadType: sel.breadType || null,
       });
     }
   }
@@ -65,7 +81,7 @@ export const orderRepository = {
         items: {
           orderBy: { createdAt: 'asc' },
           include: {
-            product: true,
+            product: { include: { category: true } },
             comboItems: { orderBy: { createdAt: 'asc' } },
           },
         },
@@ -87,7 +103,7 @@ export const orderRepository = {
         items: {
           orderBy: { createdAt: 'asc' },
           include: {
-            product: true,
+            product: { include: { category: true } },
             comboItems: { orderBy: { createdAt: 'asc' } },
           },
         },
@@ -141,7 +157,7 @@ export const orderRepository = {
 
   create: (data: {
     branchId: string; tableId: string; userId: string; customerName?: string | null;
-    notes?: string | null; items: Array<{ productId: string; quantity: number; unitPrice: number; subtotal: number }>;
+    notes?: string | null; items: Array<{ productId: string; quantity: number; unitPrice: number; subtotal: number; breadType?: string | null }>;
   }) =>
     prisma.$transaction(async (tx) => {
       // 1. Verificación atómica de la mesa: debe existir y no tener otra orden OPEN
@@ -188,13 +204,14 @@ export const orderRepository = {
           quantity: i.quantity,
           unitPrice: i.unitPrice,
           subtotal: i.subtotal,
+          breadType: i.breadType || null,
           sentToKitchen: false,
         })),
       });
       return { order, items };
     }, TX_OPTIONS),
 
-  addItems: (orderId: string, items: Array<{ productId: string; quantity: number; unitPrice: number; subtotal: number }>) =>
+  addItems: (orderId: string, items: Array<{ productId: string; quantity: number; unitPrice: number; subtotal: number; breadType?: string | null }>) =>
     prisma.$transaction(async (tx) => {
       const order = await tx.order.findUnique({ where: { id: orderId }, select: { total: true } });
       if (!order) throw new Error('Pedido no encontrado');
@@ -203,7 +220,8 @@ export const orderRepository = {
       await tx.order.update({ where: { id: orderId }, data: { total: newTotal } });
       const created = await tx.orderItem.createManyAndReturn({
         data: items.map(i => ({
-          orderId, productId: i.productId, quantity: i.quantity, unitPrice: i.unitPrice, subtotal: i.subtotal, sentToKitchen: false,
+          orderId, productId: i.productId, quantity: i.quantity, unitPrice: i.unitPrice, subtotal: i.subtotal,
+          breadType: i.breadType || null, sentToKitchen: false,
         })),
       });
       return created;
@@ -266,19 +284,32 @@ export const orderRepository = {
     }, TX_OPTIONS),
 
   /**
-   * Sincroniza cantidad y/o selecciones de combo de un item en los envíos
+   * Sincroniza cantidad, pan/focaccia y/o selecciones de combo de un item en los envíos
    * PENDING de la orden (cuando se edita desde POS o cocina).
    */
-  syncKitchenItem: (orderId: string, orderItemId: string, data: { quantity: number; comboSelections?: Array<{ productId: string; productName: string; lineLabel?: string | null }> }) =>
+  syncKitchenItem: (orderId: string, orderItemId: string, data: {
+    quantity: number;
+    breadType?: string | null;
+    comboSelections?: Array<{
+      productId: string;
+      productName: string;
+      lineLabel?: string | null;
+      extraPrice?: number;
+      isCustom?: boolean;
+      breadType?: string | null;
+    }>;
+  }) =>
     prisma.$transaction(async (tx) => {
       const items = await tx.kitchenSendItem.findMany({
         where: { orderItemId, send: { orderId, status: 'PENDING' } },
         select: { id: true, sendId: true },
       });
       if (items.length === 0) return;
+      const itemUpdate: Record<string, unknown> = { quantity: data.quantity };
+      if (data.breadType !== undefined) itemUpdate.breadType = data.breadType;
       await tx.kitchenSendItem.updateMany({
         where: { id: { in: items.map(i => i.id) } },
-        data: { quantity: data.quantity },
+        data: itemUpdate,
       });
       if (data.comboSelections) {
         await tx.kitchenSendCombo.deleteMany({ where: { kitchenSendItemId: { in: items.map(i => i.id) } } });
@@ -290,6 +321,9 @@ export const orderRepository = {
             productName: sel.productName,
             quantity: data.quantity,
             lineLabel: sel.lineLabel || null,
+            extraPrice: Number(sel.extraPrice || 0),
+            isCustom: Boolean(sel.isCustom),
+            breadType: sel.breadType || null,
           }))
         );
         if (allCombos.length > 0) {
@@ -297,6 +331,12 @@ export const orderRepository = {
         }
       }
     }, TX_OPTIONS),
+
+  markKitchenNoteRead: (sendId: string) =>
+    prisma.kitchenSend.update({
+      where: { id: sendId },
+      data: { noteReadAt: new Date() },
+    }),
 
   markKitchenSendReady: (sendId: string) =>
     prisma.kitchenSend.update({

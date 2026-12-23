@@ -1,11 +1,41 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useBranch } from '@/contexts/BranchContext';
 import { api } from '@/services/api';
-import { formatCurrency, getPaymentMethodLabel } from '@/lib/utils';
+import { formatCurrency, getPaymentMethodLabel, FOCACCIA_EXTRA, getBreadLabel } from '@/lib/utils';
 import toast from 'react-hot-toast';
 import { Loader2, Plus, Minus, Trash2, Receipt, ChefHat, ShoppingCart, X, Search, Banknote, CreditCard, Smartphone, Package, Layers, CheckCircle, XCircle, FileText, ChevronRight, ChevronLeft, Pencil } from 'lucide-react';
-import type { TableItem, Product, Category, Order, OrderItem, ApiResponse, PaymentMethod, KitchenSend, ComboLine, Customer } from '@/types';
+import type { TableItem, Product, Category, Order, OrderItem, ApiResponse, PaymentMethod, KitchenSend, ComboLine, Customer, BreadType } from '@/types';
 import { hasKitchenPending } from '@/types';
+
+interface ComboSelectionDraft {
+  productId: string;
+  productName: string;
+  extraPrice: number;
+  isCustom: boolean;
+  breadType: BreadType | null;
+  breadOption: boolean;
+}
+
+interface CartComboSelection {
+  productId: string;
+  productName: string;
+  lineLabel: string;
+  extraPrice: number;
+  isCustom: boolean;
+  breadType: BreadType | null;
+}
+
+interface CartItem {
+  product: Product;
+  quantity: number;
+  unitPrice: number;
+  subtotal: number;
+  breadType?: BreadType | null;
+  comboSelections?: CartComboSelection[];
+  uid: string;
+}
+
+const roundMoney = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 
 export default function POSPage() {
   const { currentBranch } = useBranch();
@@ -28,21 +58,16 @@ export default function POSPage() {
 
   // Order data
   const [currentOrder, setCurrentOrder] = useState<Order | null>(null);
-  const [cart, setCart] = useState<Array<{
-    product: Product;
-    quantity: number;
-    subtotal: number;
-    comboSelections?: Array<{ productId: string; productName: string; lineLabel: string }>;
-    // Identificador único por instancia (necesario porque un mismo combo puede
-    // agregarse varias veces con selecciones DIFERENTES)
-    uid: string;
-  }>>([]);
+  const [cart, setCart] = useState<CartItem[]>([]);
 
   // Combo selection
   const [showComboModal, setShowComboModal] = useState(false);
   const [comboProduct, setComboProduct] = useState<Product | null>(null);
   const [comboLines, setComboLines] = useState<ComboLine[]>([]);
-  const [comboSelections, setComboSelections] = useState<Record<string, string[]>>({});
+  const [comboSelections, setComboSelections] = useState<Record<string, ComboSelectionDraft[]>>({});
+  const [comboCustomDrafts, setComboCustomDrafts] = useState<Record<string, { productId: string; extraPrice: string }>>({});
+  // Modal de pan/focaccia para sánduche simple
+  const [breadProduct, setBreadProduct] = useState<Product | null>(null);
   // Modo edición: se está modificando un combo YA en el pedido
   const [editingComboItem, setEditingComboItem] = useState<OrderItem | null>(null);
   const [editingQty, setEditingQty] = useState(1);
@@ -296,21 +321,49 @@ export default function POSPage() {
     } catch { /* silent */ }
   }, []);
 
+  const selectionExtra = (sel: { extraPrice?: number | null; breadType?: BreadType | null }): number =>
+    roundMoney(Number(sel.extraPrice || 0) + (sel.breadType === 'FOCACCIA' ? FOCACCIA_EXTRA : 0));
+
+  const comboUnitPrice = (product: Product, selections: Array<{ extraPrice?: number | null; breadType?: BreadType | null }>) =>
+    roundMoney(Number(product.price) + selections.reduce((sum, sel) => sum + selectionExtra(sel), 0));
+
+  const closeComboModal = () => {
+    setShowComboModal(false);
+    setComboProduct(null);
+    setEditingComboItem(null);
+    setComboCustomDrafts({});
+  };
+
   const openComboSelector = async (product: Product, editingItem?: OrderItem) => {
     setComboProduct(product);
     setEditingComboItem(editingItem || null);
     setEditingQty(editingItem?.quantity || 1);
+    setComboCustomDrafts({});
     try {
       const categoryId = product.categoryId;
-      const res = await api.get<ApiResponse<ComboLine[]>>(`/categories/${categoryId}/combos`);
+      const [res] = await Promise.all([
+        api.get<ApiResponse<ComboLine[]>>(`/categories/${categoryId}/combos`),
+        products.length === 0 ? fetchProducts() : Promise.resolve(),
+      ]);
       if (res.success && res.data) {
         setComboLines(res.data);
-        // Init selections (las existentes si es edición)
-        const init: Record<string, string[]> = {};
+        // Init selections (las existentes si es edición, incluyendo cambios/pan/adicional)
+        const init: Record<string, ComboSelectionDraft[]> = {};
         res.data.forEach(line => {
-          init[line.id] = editingItem?.comboItems
-            ? editingItem.comboItems.filter(c => c.lineLabel === line.label).map(c => c.productId)
-            : [];
+          const existing = editingItem?.comboItems?.filter(c => c.lineLabel === line.label) || [];
+          init[line.id] = existing.map(c => {
+            const optionProduct = line.comboLineProducts?.find(clp => clp.productId === c.productId)?.product;
+            const catalogProduct = products.find(p => p.id === c.productId);
+            const breadOption = Boolean(optionProduct?.breadOption) || Boolean(catalogProduct?.breadOption) || Boolean(c.breadType);
+            return {
+              productId: c.productId,
+              productName: c.productName,
+              extraPrice: Number(c.extraPrice || 0),
+              isCustom: Boolean(c.isCustom),
+              breadType: (c.breadType as BreadType | null) ?? null,
+              breadOption,
+            };
+          });
         });
         setComboSelections(init);
         setShowComboModal(true);
@@ -320,23 +373,37 @@ export default function POSPage() {
     }
   };
 
+  const addProductToCart = (product: Product, breadType: BreadType | null = null) => {
+    const unitPrice = roundMoney(Number(product.price) + (breadType === 'FOCACCIA' ? FOCACCIA_EXTRA : 0));
+    setCart(prev => {
+      const existing = prev.find(item =>
+        item.product.id === product.id &&
+        (item.breadType || null) === (breadType || null) &&
+        !item.comboSelections
+      );
+      if (existing) {
+        return prev.map(item =>
+          item.uid === existing.uid
+            ? { ...item, quantity: item.quantity + 1, subtotal: roundMoney((item.quantity + 1) * item.unitPrice) }
+            : item
+        );
+      }
+      return [...prev, { product, quantity: 1, unitPrice, subtotal: unitPrice, breadType, uid: crypto.randomUUID() }];
+    });
+  };
+
   const addToCart = (product: Product) => {
     // If product category is combo, open combo selector instead
     if (product.category?.isCombo) {
       openComboSelector(product);
       return;
     }
-    setCart(prev => {
-      const existing = prev.find(item => item.product.id === product.id);
-      if (existing) {
-        return prev.map(item =>
-          item.product.id === product.id
-            ? { ...item, quantity: item.quantity + 1, subtotal: (item.quantity + 1) * Number(product.price) }
-            : item
-        );
-      }
-      return [...prev, { product, quantity: 1, subtotal: Number(product.price), uid: crypto.randomUUID() }];
-    });
+    // Si el producto permite elegir pan o focaccia, pedir la opción primero
+    if (product.breadOption) {
+      setBreadProduct(product);
+      return;
+    }
+    addProductToCart(product, null);
   };
 
   /** Valida que las selecciones cumplan min/max de cada línea del combo. */
@@ -356,15 +423,18 @@ export default function POSPage() {
   };
 
   /** Convierte las selecciones del modal en la lista que viaja al backend. */
-  const buildComboSelections = (): Array<{ productId: string; productName: string; lineLabel: string }> => {
-    const selections: Array<{ productId: string; productName: string; lineLabel: string }> = [];
+  const buildComboSelections = (): CartComboSelection[] => {
+    const selections: CartComboSelection[] = [];
     for (const line of comboLines) {
-      const selected = comboSelections[line.id] || [];
-      for (const productId of selected) {
-        const lineProduct = line.comboLineProducts?.find(clp => clp.productId === productId)?.product;
-        if (lineProduct) {
-          selections.push({ productId: lineProduct.id, productName: lineProduct.name, lineLabel: line.label });
-        }
+      for (const sel of comboSelections[line.id] || []) {
+        selections.push({
+          productId: sel.productId,
+          productName: sel.productName,
+          lineLabel: line.label,
+          extraPrice: roundMoney(Number(sel.extraPrice || 0)),
+          isCustom: sel.isCustom,
+          breadType: sel.breadType,
+        });
       }
     }
     return selections;
@@ -375,15 +445,14 @@ export default function POSPage() {
     // Validate selections
     if (!validateComboSelections()) return;
     const selections = buildComboSelections();
+    const unitPrice = comboUnitPrice(comboProduct, selections);
     setCart(prev => [
       // Cada combo agregado es un item SEPARADO (uid único): dos desayunos
       // pueden tener selecciones diferentes, no deben agruparse.
       ...prev,
-      { product: comboProduct, quantity: 1, subtotal: Number(comboProduct.price), comboSelections: selections, uid: crypto.randomUUID() },
+      { product: comboProduct, quantity: 1, unitPrice, subtotal: unitPrice, breadType: null, comboSelections: selections, uid: crypto.randomUUID() },
     ]);
-    setShowComboModal(false);
-    setComboProduct(null);
-    setEditingComboItem(null);
+    closeComboModal();
     toast.success(`${comboProduct.name} agregado con opciones`);
   };
 
@@ -404,8 +473,7 @@ export default function POSPage() {
         });
         if (res.success && res.data) {
           toast.success('Combo actualizado');
-          setShowComboModal(false);
-          setEditingComboItem(null);
+          closeComboModal();
           setCurrentOrder(res.data);
           setKitchenPending(hasKitchenPending(res.data));
         }
@@ -472,25 +540,107 @@ export default function POSPage() {
     } finally { setSubmitting(false); }
   };
 
-  const toggleComboSelection = (lineId: string, productId: string, maxSelect: number) => {
+  const toggleComboSelection = (lineId: string, option: { id: string; name: string; breadOption?: boolean }, maxSelect: number) => {
     setComboSelections(prev => {
       const current = prev[lineId] || [];
-      if (current.includes(productId)) {
-        return { ...prev, [lineId]: current.filter(id => id !== productId) };
+      const exists = current.some(sel => sel.productId === option.id);
+      if (exists) {
+        return { ...prev, [lineId]: current.filter(sel => sel.productId !== option.id) };
       }
       if (current.length >= maxSelect) {
         toast.error(`Máximo ${maxSelect} selecciones`);
         return prev;
       }
-      return { ...prev, [lineId]: [...current, productId] };
+      return {
+        ...prev,
+        [lineId]: [
+          ...current,
+          {
+            productId: option.id,
+            productName: option.name,
+            extraPrice: 0,
+            isCustom: false,
+            breadType: option.breadOption ? 'PAN' : null,
+            breadOption: Boolean(option.breadOption),
+          },
+        ],
+      };
     });
+  };
+
+  const removeComboSelection = (lineId: string, productId: string) => {
+    setComboSelections(prev => ({
+      ...prev,
+      [lineId]: (prev[lineId] || []).filter(sel => sel.productId !== productId),
+    }));
+  };
+
+  const setComboSelectionBread = (lineId: string, productId: string, breadType: BreadType) => {
+    setComboSelections(prev => ({
+      ...prev,
+      [lineId]: (prev[lineId] || []).map(sel =>
+        sel.productId === productId ? { ...sel, breadType } : sel
+      ),
+    }));
+  };
+
+  const addCustomComboSelection = (line: ComboLine) => {
+    const draft = comboCustomDrafts[line.id];
+    if (!draft?.productId) {
+      toast.error('Selecciona el producto simple por el que se va a cambiar');
+      return;
+    }
+    const product = products.find(p => p.id === draft.productId);
+    if (!product) {
+      toast.error('Producto no encontrado');
+      return;
+    }
+    if (product.category?.isCombo) {
+      toast.error('Selecciona un producto simple, no un combo');
+      return;
+    }
+    const parsedExtra = draft.extraPrice.trim() === '' ? 0 : Number(draft.extraPrice.replace(',', '.'));
+    if (!Number.isFinite(parsedExtra) || parsedExtra < 0) {
+      toast.error('Ingresa un valor adicional válido (mayor o igual a 0)');
+      return;
+    }
+    const extraPrice = roundMoney(parsedExtra);
+    const current = comboSelections[line.id] || [];
+    if (current.some(sel => sel.productId === product.id)) {
+      toast.error('Ese producto ya está seleccionado en esta opción del combo');
+      return;
+    }
+    if (current.length >= line.maxSelect) {
+      toast.error(`Máximo ${line.maxSelect} selecciones en "${line.label}"`);
+      return;
+    }
+    const isConfigured = Boolean(line.comboLineProducts?.some(clp => clp.productId === product.id));
+    setComboSelections(prev => ({
+      ...prev,
+      [line.id]: [
+        ...(prev[line.id] || []),
+        {
+          productId: product.id,
+          productName: product.name,
+          extraPrice,
+          isCustom: !isConfigured || extraPrice > 0,
+          breadType: product.breadOption ? 'PAN' : null,
+          breadOption: Boolean(product.breadOption),
+        },
+      ],
+    }));
+    setComboCustomDrafts(prev => ({ ...prev, [line.id]: { productId: '', extraPrice: '' } }));
   };
 
   const updateQty = (uid: string, delta: number) => {
     setCart(prev =>
       prev.map(item =>
         item.uid === uid
-          ? { ...item, quantity: Math.max(1, item.quantity + delta), subtotal: Math.max(1, item.quantity + delta) * Number(item.product.price) }
+          ? {
+              ...item,
+              quantity: Math.max(1, item.quantity + delta),
+              subtotal: roundMoney(Math.max(1, item.quantity + delta) * item.unitPrice),
+            }
           : item
       ).filter(item => item.quantity > 0)
     );
@@ -501,6 +651,67 @@ export default function POSPage() {
   };
 
   const totalCart = cart.reduce((s, i) => s + i.subtotal, 0);
+
+  const renderCartItemInfo = (item: CartItem) => (
+    <>
+      <p className="font-medium text-cocoa-800 break-words">
+        {item.product.name}
+        {item.breadType && (
+          <span className="ml-1 inline-flex items-center rounded-full bg-amber-100 px-1.5 py-0.5 text-[9px] font-semibold text-amber-800">
+            {getBreadLabel(item.breadType)}{item.breadType === 'FOCACCIA' ? ` +$${FOCACCIA_EXTRA.toFixed(2)}` : ''}
+          </span>
+        )}
+      </p>
+      {item.comboSelections && item.comboSelections.length > 0 && (
+        <div className="flex flex-wrap gap-1 mt-0.5">
+          {item.comboSelections.map((sel, si) => (
+            <span key={si} className="inline-flex items-center gap-0.5 rounded-full bg-cocoa-50 px-1.5 py-0.5 text-[9px] text-cocoa-600">
+              {sel.isCustom && <span className="font-bold text-amber-700">Cambio:</span>}
+              {sel.productName}
+              {sel.breadType && <span className="font-semibold text-amber-700">({getBreadLabel(sel.breadType)})</span>}
+              {Number(sel.extraPrice || 0) > 0 && <span className="font-bold text-emerald-700">+${Number(sel.extraPrice).toFixed(2)}</span>}
+              {item.quantity > 1 && <span className="font-bold text-cocoa-800"> x{item.quantity}</span>}
+            </span>
+          ))}
+        </div>
+      )}
+    </>
+  );
+
+  const renderOrderItemInfo = (item: OrderItem) => (
+    <div className="min-w-0 flex-1">
+      <span className="text-cocoa-700">
+        {item.product?.name} <span className="text-cocoa-300">x{item.quantity}</span>
+      </span>
+      {item.breadType && (
+        <span className="ml-1 inline-flex items-center rounded-full bg-amber-100 px-1.5 py-0.5 text-[9px] font-semibold text-amber-800">
+          {getBreadLabel(item.breadType)}{item.breadType === 'FOCACCIA' ? ` +$${FOCACCIA_EXTRA.toFixed(2)}` : ''}
+        </span>
+      )}
+      {item.comboItems && item.comboItems.length > 0 && (
+        <div className="flex flex-wrap gap-1 mt-1">
+          {item.comboItems.map((c) => (
+            <span key={c.id} className="inline-flex items-center gap-0.5 rounded-full bg-cocoa-50 px-1.5 py-0.5 text-[10px] text-cocoa-600">
+              {c.isCustom && <span className="font-bold text-amber-700">Cambio:</span>}
+              {c.productName}
+              {c.breadType && <span className="font-semibold text-amber-700">({getBreadLabel(c.breadType)})</span>}
+              {Number(c.extraPrice || 0) > 0 && <span className="font-bold text-emerald-700">+${Number(c.extraPrice).toFixed(2)}</span>}
+              {c.quantity > 1 && <span className="font-bold text-cocoa-800"> x{c.quantity}</span>}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
+  const buildOrderItemsPayload = () => cart.map(i => ({
+    productId: i.product.id,
+    quantity: i.quantity,
+    unitPrice: i.unitPrice,
+    subtotal: i.subtotal,
+    breadType: i.breadType ?? null,
+    comboSelections: i.comboSelections,
+  }));
 
   const submitOrder = async () => {
     if (isSubmittingRef.current || submitting) return;
@@ -517,13 +728,7 @@ export default function POSPage() {
           branchId: currentBranch.id,
           customerName: customerNameInput.trim(),
           notes: notesInput.trim() || undefined,
-          items: cart.map(i => ({
-            productId: i.product.id,
-            quantity: i.quantity,
-            unitPrice: Number(i.product.price),
-            subtotal: i.subtotal,
-            comboSelections: i.comboSelections,
-          })),
+          items: buildOrderItemsPayload(),
         });
         if (res.success) {
           toast.success('Pedido para llevar enviado a cocina');
@@ -537,7 +742,7 @@ export default function POSPage() {
           tableId: selectedTable!.id,
           branchId: currentBranch.id,
           notes: notesInput.trim() || undefined,
-          items: cart.map(i => ({ productId: i.product.id, quantity: i.quantity, unitPrice: Number(i.product.price), subtotal: i.subtotal, comboSelections: i.comboSelections })),
+          items: buildOrderItemsPayload(),
         });
         if (res.success) {
           toast.success('Pedido enviado a cocina');
@@ -561,7 +766,7 @@ export default function POSPage() {
     setSubmitting(true);
     try {
       const res = await api.post<ApiResponse<Order>>(`/orders/${currentOrder.id}/items`, {
-        items: cart.map(i => ({ productId: i.product.id, quantity: i.quantity, unitPrice: Number(i.product.price), subtotal: i.subtotal, comboSelections: i.comboSelections })),
+        items: buildOrderItemsPayload(),
       });
       if (res.success) {
         toast.success('Productos agregados y enviados a cocina');
@@ -631,15 +836,22 @@ export default function POSPage() {
     const w = window.open('', '_blank');
     if (!w) return;
     const itemsHtml = order.items.map((item: any) => {
+      const breadText = item.breadType ? ` (${getBreadLabel(item.breadType)})` : '';
       const comboHtml = (item.comboItems && item.comboItems.length > 0)
-        ? item.comboItems.map((c: any) => `
-          <tr><td style="text-align:left;padding-left:8px;font-size:10px">- ${c.productName}${c.quantity > 1 ? ` x${c.quantity}` : ''}</td>
+        ? item.comboItems.map((c: any) => {
+          const cBread = c.breadType ? ` (${getBreadLabel(c.breadType)})` : '';
+          const extra = Number(c.extraPrice || 0);
+          const extraText = extra > 0 ? ` +$${extra.toFixed(2)}` : '';
+          const detail = `${c.isCustom ? 'Cambio: ' : ''}${c.productName}${cBread}${extraText}`;
+          return `
+          <tr><td style="text-align:left;padding-left:8px;font-size:10px">- ${detail}${c.quantity > 1 ? ` x${c.quantity}` : ''}</td>
           <td style="text-align:center;font-size:10px"></td>
           <td style="text-align:right;font-size:10px"></td>
-          <td style="text-align:right;font-size:10px"></td></tr>`).join('')
+          <td style="text-align:right;font-size:10px"></td></tr>`;
+        }).join('')
         : '';
       return `
-      <tr><td style="text-align:left">${item.product?.name || 'Producto'}</td>
+      <tr><td style="text-align:left">${item.product?.name || 'Producto'}${breadText}</td>
       <td style="text-align:center">${item.quantity}</td>
       <td style="text-align:right">$${Number(item.unitPrice).toFixed(2)}</td>
       <td style="text-align:right">$${Number(item.subtotal).toFixed(2)}</td></tr>
@@ -685,6 +897,13 @@ export default function POSPage() {
   };
 
   const paymentTotal = payments.reduce((s, p) => s + Number(p.amount || 0), 0);
+  const simpleProducts = products.filter(p => !p.category?.isCombo);
+  const simpleProductsByCategory = simpleProducts.reduce<Record<string, Product[]>>((acc, p) => {
+    const key = p.category?.name || 'Otros';
+    if (!acc[key]) acc[key] = [];
+    acc[key].push(p);
+    return acc;
+  }, {});
   if (!currentBranch) return <div className="flex h-64 items-center justify-center"><p className="text-cocoa-300">Selecciona un local</p></div>;
   if (loading) return <div className="flex h-64 items-center justify-center"><Loader2 size={32} className="animate-spin text-cocoa-500" /></div>;
 
@@ -860,17 +1079,7 @@ export default function POSPage() {
                     {cart.map(item => (
                       <div key={item.uid} className="flex items-center gap-2 bg-white rounded-xl p-2 text-xs shadow-sm shadow-cocoa-900/5 border border-milk-200/60">
                         <div className="flex-1 min-w-0">
-                          <p className="truncate font-medium text-cocoa-800">{item.product.name}</p>
-                          {item.comboSelections && item.comboSelections.length > 0 && (
-                            <div className="flex flex-wrap gap-1 mt-0.5">
-                              {item.comboSelections.map((sel, si) => (
-                                <span key={si} className="inline-flex items-center gap-0.5 rounded-full bg-cocoa-50 px-1.5 py-0.5 text-[9px] text-cocoa-600">
-                                  {sel.productName}
-                                  {item.quantity > 1 && <span className="font-bold text-cocoa-800"> x{item.quantity}</span>}
-                                </span>
-                              ))}
-                            </div>
-                          )}
+                          {renderCartItemInfo(item)}
                         </div>
                         <div className="flex items-center gap-1">
                           <button onClick={() => updateQty(item.uid, -1)} className="flex h-6 w-6 items-center justify-center rounded-lg bg-milk-100 text-cocoa-600 hover:bg-milk-200 transition-colors"><Minus size={12} /></button>
@@ -907,19 +1116,7 @@ export default function POSPage() {
                 <div className="bg-milk-50/80 rounded-xl border border-milk-200/70 p-3 text-xs space-y-1.5 max-h-40 overflow-y-auto">
                   {currentOrder?.items?.map(item => (
                     <div key={item.id} className="flex justify-between items-center text-cocoa-700 gap-2 bg-white rounded-lg px-2 py-1.5 border border-milk-200/60">
-                      <div className="min-w-0 flex-1">
-                        <span>{item.product?.name} <span className="text-cocoa-400">x{item.quantity}</span></span>
-                        {item.comboItems && item.comboItems.length > 0 && (
-                          <div className="flex flex-wrap gap-1 mt-0.5">
-                            {item.comboItems.map((c) => (
-                              <span key={c.id} className="inline-flex items-center gap-0.5 rounded-full bg-cocoa-50 px-1.5 py-0.5 text-[9px] text-cocoa-600">
-                                {c.productName}
-                                {c.quantity > 1 && <span className="font-bold text-cocoa-800"> x{c.quantity}</span>}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                      </div>
+                      {renderOrderItemInfo(item)}
                       <div className="flex items-center gap-1 shrink-0">
                         {item.product?.category?.isCombo && (
                           <button
@@ -962,17 +1159,7 @@ export default function POSPage() {
                     {cart.map(item => (
                       <div key={item.uid} className="flex items-center gap-2 bg-white rounded-xl p-2 text-xs shadow-sm shadow-cocoa-900/5 border border-milk-200/60">
                         <div className="flex-1 min-w-0">
-                          <p className="truncate font-medium text-cocoa-800">{item.product.name}</p>
-                          {item.comboSelections && item.comboSelections.length > 0 && (
-                            <div className="flex flex-wrap gap-1 mt-0.5">
-                              {item.comboSelections.map((sel, si) => (
-                                <span key={si} className="inline-flex items-center gap-0.5 rounded-full bg-cocoa-50 px-1.5 py-0.5 text-[9px] text-cocoa-600">
-                                  {sel.productName}
-                                  {item.quantity > 1 && <span className="font-bold text-cocoa-800"> x{item.quantity}</span>}
-                                </span>
-                              ))}
-                            </div>
-                          )}
+                          {renderCartItemInfo(item)}
                         </div>
                         <div className="flex items-center gap-1">
                           <button onClick={() => updateQty(item.uid, -1)} className="flex h-6 w-6 items-center justify-center rounded-lg bg-milk-100 text-cocoa-600 hover:bg-milk-200 transition-colors"><Minus size={12} /></button>
@@ -1008,20 +1195,8 @@ export default function POSPage() {
               <div className="flex-1 overflow-y-auto bg-milk-50/80 rounded-2xl border border-milk-200/70 p-4 space-y-2">
                 {currentOrder.items?.map(item => (
                   <div key={item.id} className="flex justify-between items-center bg-white rounded-xl px-3 py-2.5 shadow-sm shadow-cocoa-900/5 border border-milk-200/60">
-                    <div className="min-w-0">
-                      <span className="text-sm text-cocoa-700">
-                        {item.product?.name} <span className="text-cocoa-300">x{item.quantity}</span>
-                      </span>
-                      {item.comboItems && item.comboItems.length > 0 && (
-                        <div className="flex flex-wrap gap-1 mt-1">
-                          {item.comboItems.map((c) => (
-                            <span key={c.id} className="inline-flex items-center gap-0.5 rounded-full bg-cocoa-50 px-1.5 py-0.5 text-[10px] text-cocoa-600">
-                              {c.productName}
-                              {c.quantity > 1 && <span className="font-bold text-cocoa-800"> x{c.quantity}</span>}
-                            </span>
-                          ))}
-                        </div>
-                      )}
+                    <div className="min-w-0 flex-1 text-sm">
+                      {renderOrderItemInfo(item)}
                     </div>
                     <div className="flex items-center gap-1 shrink-0 ml-2">
                       {item.product?.category?.isCombo && (
@@ -1424,14 +1599,14 @@ export default function POSPage() {
 
       {/* MODAL: Combo selector */}
       {showComboModal && comboProduct && (
-        <div className="modal-overlay" onClick={() => setShowComboModal(false)}>
+        <div className="modal-overlay" onClick={closeComboModal}>
           <div className="w-full max-w-lg modal-content max-h-[90vh] flex flex-col mx-2 sm:mx-0" onClick={e => e.stopPropagation()}>
             <div className="flex items-center justify-between border-b border-milk-200/70 px-6 py-4 shrink-0 bg-gradient-to-r from-milk-50/60 to-transparent rounded-t-3xl">
               <h2 className="text-base font-semibold text-cocoa-900 flex items-center gap-2.5">
                 <span className="h-5 w-1 rounded-full bg-gradient-to-b from-cocoa-500 to-cocoa-700" />
                 {editingComboItem ? `Editar ${comboProduct.name}` : `Personalizar ${comboProduct.name}`}
               </h2>
-              <button onClick={() => { setShowComboModal(false); setEditingComboItem(null); }} className="btn-ghost p-1.5 rounded-xl hover:bg-milk-100"><X size={18} /></button>
+              <button onClick={closeComboModal} className="btn-ghost p-1.5 rounded-xl hover:bg-milk-100"><X size={18} /></button>
             </div>
             <div className="flex-1 overflow-y-auto p-5 space-y-5">
               <div className="flex items-center gap-3 rounded-xl bg-cocoa-50/50 border border-cocoa-200/60 p-3">
@@ -1441,6 +1616,12 @@ export default function POSPage() {
                 <div className="flex-1">
                   <p className="font-semibold text-cocoa-900">{comboProduct.name}</p>
                   <p className="text-sm font-bold text-cocoa-600">{formatCurrency(Number(comboProduct.price))}</p>
+                  {(() => {
+                    const extras = roundMoney(comboUnitPrice(comboProduct, buildComboSelections()) - Number(comboProduct.price));
+                    return extras > 0 ? (
+                      <p className="text-[11px] font-semibold text-emerald-700">Incluye cambios/adicionales: +{formatCurrency(extras)}</p>
+                    ) : null;
+                  })()}
                 </div>
                 {editingComboItem && (
                   <div className="flex items-center gap-1.5">
@@ -1455,7 +1636,10 @@ export default function POSPage() {
                 <p className="text-center text-cocoa-300 py-8">Este combo no tiene opciones configuradas</p>
               )}
 
-              {comboLines.map(line => (
+              {comboLines.map(line => {
+                const selectedForLine = comboSelections[line.id] || [];
+                const draft = comboCustomDrafts[line.id] || { productId: '', extraPrice: '' };
+                return (
                 <div key={line.id} className="space-y-2.5">
                   <div className="flex items-center gap-2">
                     <span className="h-5 w-1 rounded-full bg-gradient-to-b from-cocoa-400 to-cocoa-600" />
@@ -1464,9 +1648,55 @@ export default function POSPage() {
                     <span className="text-[10px] text-cocoa-300 ml-auto">
                       {line.minSelect === line.maxSelect
                         ? `Selecciona ${line.minSelect}`
-                        : `Min ${line.minSelect} · Max ${line.maxSelect}`}
+                        : `Min ${line.minSelect} · Max ${line.maxSelect}`} ({selectedForLine.length}/{line.maxSelect})
                     </span>
                   </div>
+
+                  {/* Seleccionados (incluye cambios por producto simple) */}
+                  {selectedForLine.length > 0 && (
+                    <div className="space-y-1.5">
+                      {selectedForLine.map(sel => (
+                        <div key={sel.productId} className="flex flex-wrap items-center gap-1.5 rounded-xl border border-cocoa-200/70 bg-white px-2.5 py-2">
+                          {sel.isCustom && (
+                            <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold uppercase text-amber-800">Cambio</span>
+                          )}
+                          <span className="text-sm font-medium text-cocoa-800">{sel.productName}</span>
+                          {sel.extraPrice > 0 && (
+                            <span className="rounded-full bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700">
+                              +{formatCurrency(sel.extraPrice)}
+                            </span>
+                          )}
+                          {sel.breadOption && (
+                            <div className="ml-auto flex items-center gap-1">
+                              {(['PAN', 'FOCACCIA'] as BreadType[]).map(bt => (
+                                <button
+                                  key={bt}
+                                  type="button"
+                                  onClick={() => setComboSelectionBread(line.id, sel.productId, bt)}
+                                  className={`rounded-lg border px-2 py-1 text-[10px] font-semibold transition-colors ${
+                                    sel.breadType === bt
+                                      ? 'border-cocoa-600 bg-cocoa-600 text-milk-50'
+                                      : 'border-milk-200 bg-white text-cocoa-500 hover:bg-milk-100'
+                                  }`}
+                                >
+                                  {bt === 'PAN' ? 'Pan' : `Focaccia +$${FOCACCIA_EXTRA.toFixed(2)}`}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => removeComboSelection(line.id, sel.productId)}
+                            className={`rounded-full p-1 text-cocoa-300 hover:bg-red-50 hover:text-red-500 ${sel.breadOption ? '' : 'ml-auto'}`}
+                            title="Quitar selección"
+                          >
+                            <X size={13} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                     {/* Group products by category */}
                     {(() => {
@@ -1482,12 +1712,12 @@ export default function POSPage() {
                           <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                             {(clps || []).map(clp => {
                               const opt = clp.product;
-                              const isSelected = (comboSelections[line.id] || []).includes(opt.id);
+                              const isSelected = selectedForLine.some(sel => sel.productId === opt.id);
                               return (
                                 <button
                                   key={opt.id}
                                   type="button"
-                                  onClick={() => toggleComboSelection(line.id, opt.id, line.maxSelect)}
+                                  onClick={() => toggleComboSelection(line.id, opt, line.maxSelect)}
                                   className={`relative flex items-center gap-2 rounded-xl border-2 px-3 py-2.5 text-left transition-all duration-150 ${
                                     isSelected
                                       ? 'border-cocoa-500 bg-cocoa-50 shadow-md shadow-cocoa-500/20'
@@ -1501,6 +1731,9 @@ export default function POSPage() {
                                   </span>
                                   <span className={`text-sm font-medium ${isSelected ? 'text-cocoa-900' : 'text-cocoa-600'}`}>
                                     {opt.name}
+                                    {opt.breadOption && (
+                                      <span className="block text-[9px] font-semibold text-amber-600">Pan / Focaccia +${FOCACCIA_EXTRA.toFixed(2)}</span>
+                                    )}
                                   </span>
                                   {isSelected && (
                                     <span className="absolute -top-1.5 -right-1.5 flex h-4 w-4 items-center justify-center rounded-full bg-cocoa-600 text-milk-50 text-[9px] font-bold shadow-md">
@@ -1520,15 +1753,94 @@ export default function POSPage() {
                       </p>
                     )}
                   </div>
+
+                  {/* Cambio por un producto simple con valor adicional manual */}
+                  <div className="rounded-xl border border-dashed border-cocoa-200 bg-milk-50/60 p-3 space-y-2">
+                    <p className="text-[11px] font-semibold text-cocoa-500 uppercase tracking-wide">Cambiar por otro producto simple (bebida o sánduche)</p>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <select
+                        className="input text-xs py-1.5 flex-1"
+                        value={draft.productId}
+                        onChange={e => setComboCustomDrafts(prev => ({ ...prev, [line.id]: { ...draft, productId: e.target.value } }))}
+                      >
+                        <option value="">Elegir producto simple...</option>
+                        {Object.entries(simpleProductsByCategory).map(([catName, prods]) => (
+                          <optgroup key={catName} label={catName}>
+                            {prods.map(prod => (
+                              <option key={prod.id} value={prod.id}>{prod.name} — {formatCurrency(Number(prod.price))}</option>
+                            ))}
+                          </optgroup>
+                        ))}
+                      </select>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        placeholder="Valor adicional $"
+                        className="input text-xs py-1.5 sm:w-32"
+                        value={draft.extraPrice}
+                        onChange={e => setComboCustomDrafts(prev => ({ ...prev, [line.id]: { ...draft, extraPrice: e.target.value } }))}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => addCustomComboSelection(line)}
+                        className="btn-secondary text-xs py-1.5 px-3 whitespace-nowrap"
+                      >
+                        <Plus size={13} /> Agregar cambio
+                      </button>
+                    </div>
+                    <p className="text-[10px] text-cocoa-300">
+                      El valor adicional se suma al precio del combo y se muestra en cocina, ticket y factura.
+                    </p>
+                  </div>
                 </div>
-              ))}
+              );})}
             </div>
             <div className="border-t border-milk-200/70 px-6 py-4 shrink-0 flex gap-3">
-              <button onClick={() => { setShowComboModal(false); setEditingComboItem(null); }} className="btn-secondary flex-1">Cancelar</button>
+              <button onClick={closeComboModal} className="btn-secondary flex-1">Cancelar</button>
               <button onClick={confirmComboAction} disabled={submitting} className="btn-primary flex-1">
-                {submitting ? 'Guardando...' : editingComboItem
-                  ? `Guardar cambios — ${formatCurrency(Number(comboProduct.price) * editingQty)}`
-                  : `Agregar al pedido — ${formatCurrency(Number(comboProduct.price))}`}
+                {submitting ? 'Guardando...' : (() => {
+                  const unitPrice = comboUnitPrice(comboProduct, buildComboSelections());
+                  const total = roundMoney(unitPrice * (editingComboItem ? editingQty : 1));
+                  return editingComboItem
+                    ? `Guardar cambios — ${formatCurrency(total)}`
+                    : `Agregar al pedido — ${formatCurrency(total)}`;
+                })()}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: Elegir pan o focaccia para sánduche simple */}
+      {breadProduct && (
+        <div className="modal-overlay" onClick={() => setBreadProduct(null)}>
+          <div className="w-full max-w-sm modal-content mx-2 sm:mx-0 p-6" onClick={e => e.stopPropagation()}>
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h2 className="text-base font-semibold text-cocoa-900">Elige el pan</h2>
+                <p className="text-xs text-cocoa-400">{breadProduct.name} — base {formatCurrency(Number(breadProduct.price))}</p>
+              </div>
+              <button onClick={() => setBreadProduct(null)} className="btn-ghost p-1.5 rounded-xl hover:bg-milk-100"><X size={18} /></button>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => { const p = breadProduct; setBreadProduct(null); addProductToCart(p, 'PAN'); }}
+                className="rounded-xl border-2 border-milk-200 bg-white p-4 text-left transition-colors hover:border-cocoa-300"
+              >
+                <p className="text-sm font-bold text-cocoa-900">Pan</p>
+                <p className="text-xs text-cocoa-400 mt-0.5">Precio base</p>
+                <p className="text-base font-bold text-cocoa-700 mt-2">{formatCurrency(Number(breadProduct.price))}</p>
+              </button>
+              <button
+                type="button"
+                onClick={() => { const p = breadProduct; setBreadProduct(null); addProductToCart(p, 'FOCACCIA'); }}
+                className="rounded-xl border-2 border-amber-300 bg-amber-50 p-4 text-left transition-colors hover:border-amber-500"
+              >
+                <p className="text-sm font-bold text-cocoa-900">Focaccia</p>
+                <p className="text-xs text-amber-700 mt-0.5">+{formatCurrency(FOCACCIA_EXTRA)}</p>
+                <p className="text-base font-bold text-amber-800 mt-2">{formatCurrency(Number(breadProduct.price) + FOCACCIA_EXTRA)}</p>
               </button>
             </div>
           </div>

@@ -11,6 +11,7 @@ orderRoutes.use(authenticate);
 
 // Kitchen sends
 orderRoutes.get('/kitchen', orderController.getKitchenSends);
+orderRoutes.patch('/kitchen/:sendId/note-read', orderController.markKitchenNoteRead);
 orderRoutes.patch('/kitchen/:sendId/ready', orderController.markKitchenReady);
 
 // Table orders

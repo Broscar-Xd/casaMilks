@@ -39,6 +39,15 @@ export function getOrderStatusLabel(status: string): string {
   return labels[status] || status;
 }
 
+/** Recargo fijo por elegir pan focaccia en un sánduche. */
+export const FOCACCIA_EXTRA = 1;
+
+export function getBreadLabel(type?: string | null): string {
+  if (type === 'FOCACCIA') return 'Focaccia';
+  if (type === 'PAN') return 'Pan';
+  return '';
+}
+
 /**
  * Traduce el método de pago a español.
  */

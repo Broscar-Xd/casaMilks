@@ -4,6 +4,8 @@ export type OrderStatus = 'OPEN' | 'CLOSED' | 'CANCELLED';
 
 export type PaymentMethod = 'CASH' | 'CARD' | 'TRANSFER' | 'DEUNA' | 'PANAPAY';
 
+export type BreadType = 'PAN' | 'FOCACCIA';
+
 export type TableStatus = 'FREE' | 'OCCUPIED' | 'PENDING_PAYMENT';
 
 export interface TableItem {
@@ -19,6 +21,7 @@ export interface KitchenSend {
   id: string;
   orderId: string;
   status: string;
+  noteReadAt?: string | null;
   createdAt: string;
   updatedAt?: string;
   items: KitchenSendItem[];
@@ -31,6 +34,7 @@ export interface KitchenSendItem {
   orderItemId?: string | null;
   productId: string;
   quantity: number;
+  breadType?: BreadType | null;
   product?: Product;
   comboItems?: KitchenSendCombo[];
 }
@@ -105,6 +109,7 @@ export interface ComboProduct {
   id: string;
   name: string;
   price: number;
+  breadOption?: boolean;
   categoryId?: string;
   category?: { name: string };
 }
@@ -116,6 +121,9 @@ export interface OrderItemCombo {
   productName: string;
   quantity: number;
   lineLabel: string | null;
+  extraPrice?: number;
+  isCustom?: boolean;
+  breadType?: BreadType | null;
 }
 
 export interface KitchenSendCombo {
@@ -125,6 +133,9 @@ export interface KitchenSendCombo {
   productName: string;
   quantity: number;
   lineLabel: string | null;
+  extraPrice?: number;
+  isCustom?: boolean;
+  breadType?: BreadType | null;
 }
 
 export interface Product {
@@ -137,6 +148,7 @@ export interface Product {
   image: string | null;
   active: boolean;
   requiresPreparation: boolean;
+  breadOption?: boolean;
   taxRate?: number;
   category?: Category;
   recipes?: Recipe[];
@@ -221,6 +233,7 @@ export interface OrderItem {
   quantity: number;
   unitPrice: number;
   subtotal: number;
+  breadType?: BreadType | null;
   product?: Product;
   comboItems?: OrderItemCombo[];
 }

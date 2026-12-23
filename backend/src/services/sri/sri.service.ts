@@ -8,6 +8,37 @@ import { enviarFacturaPorCorreo } from '../mail.service';
 
 const AMBIENTE = process.env.SRI_AMBIENTE || '1'; // 1=pruebas, 2=producción
 
+function breadLabel(type?: string | null): string {
+  if (type === 'FOCACCIA') return 'Focaccia';
+  if (type === 'PAN') return 'Pan';
+  return '';
+}
+
+/** Descripción del detalle para el SRI: incluye cambios de combo, focaccia y valores adicionales. */
+function buildSriDescription(item: any): string {
+  const base = item.product?.name || 'Producto';
+  const comboItems: any[] = Array.isArray(item.comboItems) ? item.comboItems : [];
+  if (comboItems.length === 0) {
+    const bread = breadLabel(item.breadType);
+    return (bread ? `${base} (${bread})` : base).slice(0, 300);
+  }
+  const parts: string[] = [];
+  for (const ci of comboItems) {
+    const isCustom = Boolean(ci.isCustom);
+    const extra = Number(ci.extraPrice || 0);
+    const bread = breadLabel(ci.breadType);
+    if (!isCustom && extra <= 0 && ci.breadType !== 'FOCACCIA') continue;
+    let detail = '';
+    if (isCustom) detail += 'Cambio: ';
+    detail += ci.productName || 'Producto';
+    if (bread) detail += ` (${bread})`;
+    if (extra > 0) detail += ` +$${extra.toFixed(2)}`;
+    parts.push(detail);
+  }
+  const desc = parts.length > 0 ? `${base} - ${parts.join('; ')}` : base;
+  return desc.slice(0, 300);
+}
+
 export interface EmitInvoiceResult {
   claveAcceso: string;
   numeroAutorizacion?: string;
@@ -36,7 +67,7 @@ export async function emitirFacturaElectronica(orderId: string): Promise<EmitInv
   const order = await prisma.order.findUnique({
     where: { id: orderId },
     include: {
-      items: { include: { product: true } },
+      items: { include: { product: true, comboItems: { orderBy: { createdAt: 'asc' } } } },
       payments: true,
       branch: { include: { fiscalConfig: true } },
       table: true,
@@ -105,7 +136,7 @@ export async function emitirFacturaElectronica(orderId: string): Promise<EmitInv
     fechaEmision: order.createdAt,
     items: order.items.map((i) => ({
       codigoPrincipal: i.productId,
-      descripcion: i.product?.name || 'Producto',
+      descripcion: buildSriDescription(i),
       cantidad: i.quantity,
       precioUnitario: Number(i.unitPrice),
       taxRate: Number(i.product?.taxRate || 0),

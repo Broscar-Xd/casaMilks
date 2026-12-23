@@ -224,6 +224,9 @@ model OrderItemCombo {
   productName String   @map("product_name") // snapshot del nombre al momento de la venta
   quantity    Int      @default(1)
   lineLabel   String?  @map("line_label") // ej: "Bebida Caliente"
+  extraPrice  Decimal  @default(0) @map("extra_price") // valor adicional manual por unidad de combo
+  isCustom    Boolean  @default(false) @map("is_custom") // true si es un cambio por otro producto simple
+  breadType   String?  @map("bread_type") // PAN | FOCACCIA
   createdAt   DateTime @default(now()) @map("created_at")
 
   orderItem OrderItem @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
@@ -242,6 +245,9 @@ model KitchenSendCombo {
   productName       String   @map("product_name")
   quantity          Int      @default(1)
   lineLabel         String?  @map("line_label")
+  extraPrice        Decimal  @default(0) @map("extra_price")
+  isCustom          Boolean  @default(false) @map("is_custom")
+  breadType         String?  @map("bread_type")
   createdAt         DateTime @default(now()) @map("created_at")
 
   kitchenSend     KitchenSend      @relation(fields: [kitchenSendId], references: [id], onDelete: Cascade)
@@ -265,6 +271,7 @@ model Product {
   image       String?
   active      Boolean  @default(true)
   requiresPreparation Boolean @default(true) @map("requires_preparation")
+  breadOption Boolean  @default(false) @map("bread_option") // permite elegir Pan / Focaccia (+$1)
   taxRate     Decimal  @default(0) @map("tax_rate") // 0 | 5 | 15 (IVA Ecuador)
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
@@ -425,6 +432,7 @@ model OrderItem {
   unitPrice Decimal @map("unit_price")
   subtotal  Decimal
   sentToKitchen Boolean @default(false) @map("sent_to_kitchen")
+  breadType String? @map("bread_type") // PAN | FOCACCIA (producto simple)
   createdAt DateTime @default(now()) @map("created_at")
 
   order   Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
@@ -446,6 +454,7 @@ model KitchenSend {
   orderId   String   @map("order_id")
   status    String   @default("PENDING")
   // KitchenSend status: PENDING | READY
+  noteReadAt DateTime? @map("note_read_at")
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
@@ -465,6 +474,7 @@ model KitchenSendItem {
   orderItemId String?  @map("order_item_id")
   productId   String   @map("product_id")
   quantity    Int
+  breadType   String?  @map("bread_type") // PAN | FOCACCIA (producto simple)
   createdAt   DateTime @default(now()) @map("created_at")
 
   send       KitchenSend        @relation(fields: [sendId], references: [id], onDelete: Cascade)

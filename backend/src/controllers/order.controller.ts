@@ -73,6 +73,13 @@ export const orderController = {
     } catch (error) { next(error); }
   },
 
+  markKitchenNoteRead: async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const send = await orderService.markKitchenNoteRead(p(req.params, 'sendId'));
+      res.json({ success: true, data: send });
+    } catch (error) { next(error); }
+  },
+
   markKitchenReady: async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
       const send = await orderService.markKitchenReady(p(req.params, 'sendId'));
