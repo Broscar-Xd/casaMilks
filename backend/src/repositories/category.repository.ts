@@ -20,7 +20,7 @@ export const categoryRepository = {
           include: {
             sourceCategory: true,
             comboLineProducts: {
-              include: { product: { select: { id: true, name: true, price: true, breadOption: true, categoryId: true, category: { select: { name: true } } } } },
+              include: { product: { select: { id: true, name: true, description: true, price: true, categoryId: true, category: { select: { name: true, description: true } } } } },
             },
           },
           orderBy: { sortOrder: 'asc' },
@@ -64,7 +64,7 @@ export const categoryRepository = {
       include: {
         sourceCategory: true,
         comboLineProducts: {
-          include: { product: { select: { id: true, name: true, price: true, breadOption: true, categoryId: true, category: { select: { name: true } } } } },
+          include: { product: { select: { id: true, name: true, description: true, price: true, categoryId: true, category: { select: { name: true, description: true } } } } },
         },
       },
       orderBy: { sortOrder: 'asc' },

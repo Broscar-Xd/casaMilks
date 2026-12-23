@@ -18,7 +18,7 @@ export default function ProductsPage() {
   const [showModal, setShowModal] = useState(false);
   const [editing, setEditing] = useState<Product | null>(null);
   const [saving, setSaving] = useState(false);
-  const [form, setForm] = useState({ name: '', description: '', price: 0, categoryId: '', branchId: '', requiresPreparation: true, breadOption: false, taxRate: 0 });
+  const [form, setForm] = useState({ name: '', description: '', price: 0, categoryId: '', branchId: '', requiresPreparation: true, taxRate: 0 });
   const [productRecipes, setProductRecipes] = useState<Array<{ ingredientId: string; ingredientName: string; quantity: number }>>([]);
 
   useEffect(() => {
@@ -43,7 +43,7 @@ export default function ProductsPage() {
 
   const openCreate = () => {
     setEditing(null);
-    setForm({ name: '', description: '', price: 0, categoryId: categories[0]?.id || '', branchId: currentBranch?.id || '', requiresPreparation: true, breadOption: false, taxRate: 0 });
+    setForm({ name: '', description: '', price: 0, categoryId: categories[0]?.id || '', branchId: currentBranch?.id || '', requiresPreparation: true, taxRate: 0 });
     setProductRecipes([]);
     setShowModal(true);
   };
@@ -57,7 +57,6 @@ export default function ProductsPage() {
       categoryId: product.categoryId,
       branchId: product.branchId,
       requiresPreparation: product.requiresPreparation ?? true,
-      breadOption: product.breadOption ?? false,
       taxRate: Number(product.taxRate || 0),
     });
 
@@ -290,18 +289,6 @@ export default function ProductsPage() {
                     <span className="text-sm text-gray-700">No</span>
                   </label>
                 </div>
-              </div>
-              <div className="rounded-xl border border-milk-200 bg-milk-50/60 p-3">
-                <label className="flex items-center gap-2.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={form.breadOption}
-                    onChange={(e) => setForm({ ...form, breadOption: e.target.checked })}
-                    className="h-4 w-4 rounded border-cocoa-300 text-cocoa-600 focus:ring-cocoa-500"
-                  />
-                  <span className="text-sm font-medium text-gray-700">Permitir elegir pan o focaccia (+$1.00)</span>
-                </label>
-                <p className="mt-1 pl-6 text-xs text-cocoa-400">Aplica para sánduches simples y también cuando se eligen dentro de un combo.</p>
               </div>
               <div className="border-t border-gray-100 pt-4">
                 <div className="flex items-center justify-between mb-3">

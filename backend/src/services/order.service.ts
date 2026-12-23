@@ -53,7 +53,6 @@ type PricingProduct = {
   id: string;
   name: string;
   price: unknown;
-  breadOption: boolean;
   category: { isCombo: boolean } | null;
 };
 
@@ -68,7 +67,6 @@ async function fetchProductsForPricing(ids: string[]): Promise<Map<string, Prici
       id: true,
       name: true,
       price: true,
-      breadOption: true,
       category: { select: { isCombo: true } },
     },
   });
@@ -91,9 +89,6 @@ function resolveComboSelections(
       throw new AppError('El valor adicional no puede ser negativo');
     }
     const breadType = sel.breadType ?? null;
-    if (breadType && !product.breadOption) {
-      throw new AppError(`El producto "${product.name}" no permite elegir pan o focaccia`);
-    }
     return {
       productId: product.id,
       productName: product.name,
@@ -138,9 +133,6 @@ async function resolveOrderItems(items: OrderItemInput[]): Promise<ResolvedOrder
     }
 
     const breadType = item.breadType ?? null;
-    if (breadType && !product.breadOption) {
-      throw new AppError(`El producto "${product.name}" no permite elegir pan o focaccia`);
-    }
     const unitPrice = roundMoney(Number(product.price) + (breadType === 'FOCACCIA' ? FOCACCIA_EXTRA : 0));
     return {
       productId: item.productId,
@@ -312,7 +304,6 @@ export const orderService = {
               select: {
                 id: true,
                 name: true,
-                breadOption: true,
                 category: { select: { isCombo: true } },
               },
             },
@@ -358,9 +349,6 @@ export const orderService = {
       newUnitPrice = roundMoney(newUnitPrice - oldExtras + newExtras);
     } else if (input.breadType !== undefined && !isCombo) {
       const breadType = input.breadType ?? null;
-      if (breadType && !item.product?.breadOption) {
-        throw new AppError(`El producto "${item.product?.name || 'Producto'}" no permite elegir pan o focaccia`);
-      }
       const oldBreadExtra = item.breadType === 'FOCACCIA' ? FOCACCIA_EXTRA : 0;
       const newBreadExtra = breadType === 'FOCACCIA' ? FOCACCIA_EXTRA : 0;
       newUnitPrice = roundMoney(Number(item.unitPrice) - oldBreadExtra + newBreadExtra);

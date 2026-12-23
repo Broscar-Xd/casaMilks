@@ -24,7 +24,6 @@ export const productService = {
       price: input.price,
       image: input.image,
       requiresPreparation: input.requiresPreparation,
-      breadOption: input.breadOption ?? false,
       taxRate: input.taxRate ?? 0,
       category: { connect: { id: input.categoryId } },
       branch: { connect: { id: input.branchId } },

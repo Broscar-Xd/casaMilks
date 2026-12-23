@@ -271,7 +271,6 @@ model Product {
   image       String?
   active      Boolean  @default(true)
   requiresPreparation Boolean @default(true) @map("requires_preparation")
-  breadOption Boolean  @default(false) @map("bread_option") // permite elegir Pan / Focaccia (+$1)
   taxRate     Decimal  @default(0) @map("tax_rate") // 0 | 5 | 15 (IVA Ecuador)
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")

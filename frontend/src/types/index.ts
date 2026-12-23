@@ -108,10 +108,10 @@ export interface ComboLineProduct {
 export interface ComboProduct {
   id: string;
   name: string;
+  description?: string | null;
   price: number;
-  breadOption?: boolean;
   categoryId?: string;
-  category?: { name: string };
+  category?: { name: string; description?: string | null };
 }
 
 export interface OrderItemCombo {
@@ -148,7 +148,6 @@ export interface Product {
   image: string | null;
   active: boolean;
   requiresPreparation: boolean;
-  breadOption?: boolean;
   taxRate?: number;
   category?: Category;
   recipes?: Recipe[];

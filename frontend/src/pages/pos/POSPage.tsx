@@ -1,10 +1,10 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useBranch } from '@/contexts/BranchContext';
 import { api } from '@/services/api';
-import { formatCurrency, getPaymentMethodLabel, FOCACCIA_EXTRA, getBreadLabel } from '@/lib/utils';
+import { formatCurrency, getPaymentMethodLabel, FOCACCIA_EXTRA, getBreadLabel, supportsBreadChoice, getProductKind } from '@/lib/utils';
 import toast from 'react-hot-toast';
 import { Loader2, Plus, Minus, Trash2, Receipt, ChefHat, ShoppingCart, X, Search, Banknote, CreditCard, Smartphone, Package, Layers, CheckCircle, XCircle, FileText, ChevronRight, ChevronLeft, Pencil } from 'lucide-react';
-import type { TableItem, Product, Category, Order, OrderItem, ApiResponse, PaymentMethod, KitchenSend, ComboLine, Customer, BreadType } from '@/types';
+import type { TableItem, Product, Category, Order, OrderItem, ApiResponse, PaymentMethod, KitchenSend, ComboLine, ComboProduct, Customer, BreadType } from '@/types';
 import { hasKitchenPending } from '@/types';
 
 interface ComboSelectionDraft {
@@ -13,7 +13,7 @@ interface ComboSelectionDraft {
   extraPrice: number;
   isCustom: boolean;
   breadType: BreadType | null;
-  breadOption: boolean;
+  breadEligible: boolean;
 }
 
 interface CartComboSelection {
@@ -65,7 +65,12 @@ export default function POSPage() {
   const [comboProduct, setComboProduct] = useState<Product | null>(null);
   const [comboLines, setComboLines] = useState<ComboLine[]>([]);
   const [comboSelections, setComboSelections] = useState<Record<string, ComboSelectionDraft[]>>({});
-  const [comboCustomDrafts, setComboCustomDrafts] = useState<Record<string, { productId: string; extraPrice: string }>>({});
+  const [comboChangeDraft, setComboChangeDraft] = useState<{
+    lineId: string;
+    productId: string;
+    newProductId: string;
+    extraPrice: string;
+  } | null>(null);
   // Modal de pan/focaccia para sánduche simple
   const [breadProduct, setBreadProduct] = useState<Product | null>(null);
   // Modo edición: se está modificando un combo YA en el pedido
@@ -220,8 +225,8 @@ export default function POSPage() {
     return () => clearInterval(interval);
   }, [fetchTables, fetchTakeoutOrders, currentBranch]);
 
-  const fetchProducts = async () => {
-    if (!currentBranch) return;
+  const fetchProducts = async (): Promise<Product[]> => {
+    if (!currentBranch) return [];
     try {
       const [pRes, cRes] = await Promise.all([
         api.get<ApiResponse<Product[]>>(`/products?branchId=${currentBranch.id}`),
@@ -229,7 +234,8 @@ export default function POSPage() {
       ]);
       if (pRes.success && pRes.data) setProducts(pRes.data);
       if (cRes.success && cRes.data) setCategories(cRes.data);
-    } catch { /* silent */ }
+      return pRes.data || [];
+    } catch { return []; }
   };
 
   /** Productos filtrados localmente por categoría (sin llamada API) */
@@ -331,19 +337,19 @@ export default function POSPage() {
     setShowComboModal(false);
     setComboProduct(null);
     setEditingComboItem(null);
-    setComboCustomDrafts({});
+    setComboChangeDraft(null);
   };
 
   const openComboSelector = async (product: Product, editingItem?: OrderItem) => {
     setComboProduct(product);
     setEditingComboItem(editingItem || null);
     setEditingQty(editingItem?.quantity || 1);
-    setComboCustomDrafts({});
+    setComboChangeDraft(null);
     try {
       const categoryId = product.categoryId;
-      const [res] = await Promise.all([
+      const [res, catalog] = await Promise.all([
         api.get<ApiResponse<ComboLine[]>>(`/categories/${categoryId}/combos`),
-        products.length === 0 ? fetchProducts() : Promise.resolve(),
+        products.length === 0 ? fetchProducts() : Promise.resolve(products),
       ]);
       if (res.success && res.data) {
         setComboLines(res.data);
@@ -353,15 +359,15 @@ export default function POSPage() {
           const existing = editingItem?.comboItems?.filter(c => c.lineLabel === line.label) || [];
           init[line.id] = existing.map(c => {
             const optionProduct = line.comboLineProducts?.find(clp => clp.productId === c.productId)?.product;
-            const catalogProduct = products.find(p => p.id === c.productId);
-            const breadOption = Boolean(optionProduct?.breadOption) || Boolean(catalogProduct?.breadOption) || Boolean(c.breadType);
+            const catalogProduct = catalog.find(p => p.id === c.productId);
+            const breadEligible = Boolean(c.breadType) || supportsBreadChoice(optionProduct || catalogProduct || { name: c.productName });
             return {
               productId: c.productId,
               productName: c.productName,
               extraPrice: Number(c.extraPrice || 0),
               isCustom: Boolean(c.isCustom),
               breadType: (c.breadType as BreadType | null) ?? null,
-              breadOption,
+              breadEligible,
             };
           });
         });
@@ -398,8 +404,8 @@ export default function POSPage() {
       openComboSelector(product);
       return;
     }
-    // Si el producto permite elegir pan o focaccia, pedir la opción primero
-    if (product.breadOption) {
+    // La elección Pan / Focaccia está siempre activa (sin configuración del admin)
+    if (supportsBreadChoice(product)) {
       setBreadProduct(product);
       return;
     }
@@ -540,7 +546,7 @@ export default function POSPage() {
     } finally { setSubmitting(false); }
   };
 
-  const toggleComboSelection = (lineId: string, option: { id: string; name: string; breadOption?: boolean }, maxSelect: number) => {
+  const toggleComboSelection = (lineId: string, option: ComboProduct, maxSelect: number) => {
     setComboSelections(prev => {
       const current = prev[lineId] || [];
       const exists = current.some(sel => sel.productId === option.id);
@@ -551,6 +557,7 @@ export default function POSPage() {
         toast.error(`Máximo ${maxSelect} selecciones`);
         return prev;
       }
+      const breadEligible = supportsBreadChoice(option);
       return {
         ...prev,
         [lineId]: [
@@ -560,8 +567,8 @@ export default function POSPage() {
             productName: option.name,
             extraPrice: 0,
             isCustom: false,
-            breadType: option.breadOption ? 'PAN' : null,
-            breadOption: Boolean(option.breadOption),
+            breadType: breadEligible ? 'PAN' : null,
+            breadEligible,
           },
         ],
       };
@@ -573,6 +580,7 @@ export default function POSPage() {
       ...prev,
       [lineId]: (prev[lineId] || []).filter(sel => sel.productId !== productId),
     }));
+    setComboChangeDraft(prev => prev && prev.lineId === lineId && prev.productId === productId ? null : prev);
   };
 
   const setComboSelectionBread = (lineId: string, productId: string, breadType: BreadType) => {
@@ -584,18 +592,41 @@ export default function POSPage() {
     }));
   };
 
-  const addCustomComboSelection = (line: ComboLine) => {
-    const draft = comboCustomDrafts[line.id];
-    if (!draft?.productId) {
-      toast.error('Selecciona el producto simple por el que se va a cambiar');
+  const getComboSelectionProduct = (line: ComboLine, sel: { productId: string; productName?: string }) => {
+    return products.find(p => p.id === sel.productId)
+      || line.comboLineProducts?.find(clp => clp.productId === sel.productId)?.product;
+  };
+
+  const getComboChangeCandidates = (line: ComboLine, sel: ComboSelectionDraft): Product[] => {
+    const selectedProduct = getComboSelectionProduct(line, sel);
+    const kind = getProductKind(selectedProduct || { name: sel.productName });
+    const selectedIds = new Set((comboSelections[line.id] || []).map(s => s.productId));
+    let candidates = simpleProducts.filter(p => !selectedIds.has(p.id));
+    if (kind === 'sandwich' || kind === 'beverage') {
+      candidates = candidates.filter(p => getProductKind(p) === kind);
+    } else if (selectedProduct?.categoryId) {
+      candidates = candidates.filter(p => p.categoryId === selectedProduct.categoryId);
+    }
+    return candidates;
+  };
+
+  const openComboChange = (line: ComboLine, sel: ComboSelectionDraft) => {
+    setComboChangeDraft({ lineId: line.id, productId: sel.productId, newProductId: '', extraPrice: '0' });
+  };
+
+  const confirmComboChange = (line: ComboLine) => {
+    const draft = comboChangeDraft;
+    if (!draft) return;
+    if (!draft.newProductId) {
+      toast.error('Selecciona el producto de reemplazo');
       return;
     }
-    const product = products.find(p => p.id === draft.productId);
-    if (!product) {
+    const replacement = products.find(p => p.id === draft.newProductId);
+    if (!replacement) {
       toast.error('Producto no encontrado');
       return;
     }
-    if (product.category?.isCombo) {
+    if (replacement.category?.isCombo) {
       toast.error('Selecciona un producto simple, no un combo');
       return;
     }
@@ -604,32 +635,42 @@ export default function POSPage() {
       toast.error('Ingresa un valor adicional válido (mayor o igual a 0)');
       return;
     }
-    const extraPrice = roundMoney(parsedExtra);
     const current = comboSelections[line.id] || [];
-    if (current.some(sel => sel.productId === product.id)) {
+    const target = current.find(sel => sel.productId === draft.productId);
+    if (!target) {
+      setComboChangeDraft(null);
+      return;
+    }
+    const targetProduct = getComboSelectionProduct(line, target);
+    const targetKind = getProductKind(targetProduct || { name: target.productName });
+    const replacementKind = getProductKind(replacement);
+    if ((targetKind === 'sandwich' || targetKind === 'beverage') && replacementKind !== targetKind) {
+      toast.error(`Solo puedes cambiar por ${targetKind === 'sandwich' ? 'sánduches' : 'bebidas'}`);
+      return;
+    }
+    if (current.some(sel => sel.productId !== draft.productId && sel.productId === replacement.id)) {
       toast.error('Ese producto ya está seleccionado en esta opción del combo');
       return;
     }
-    if (current.length >= line.maxSelect) {
-      toast.error(`Máximo ${line.maxSelect} selecciones en "${line.label}"`);
-      return;
-    }
-    const isConfigured = Boolean(line.comboLineProducts?.some(clp => clp.productId === product.id));
+    const breadEligible = supportsBreadChoice(replacement);
+    const extraPrice = roundMoney(parsedExtra);
     setComboSelections(prev => ({
       ...prev,
-      [line.id]: [
-        ...(prev[line.id] || []),
-        {
-          productId: product.id,
-          productName: product.name,
-          extraPrice,
-          isCustom: !isConfigured || extraPrice > 0,
-          breadType: product.breadOption ? 'PAN' : null,
-          breadOption: Boolean(product.breadOption),
-        },
-      ],
+      [line.id]: (prev[line.id] || []).map(sel =>
+        sel.productId === draft.productId
+          ? {
+              productId: replacement.id,
+              productName: replacement.name,
+              extraPrice,
+              isCustom: true,
+              breadType: breadEligible ? (sel.breadType || 'PAN') : null,
+              breadEligible,
+            }
+          : sel
+      ),
     }));
-    setComboCustomDrafts(prev => ({ ...prev, [line.id]: { productId: '', extraPrice: '' } }));
+    setComboChangeDraft(null);
+    toast.success('Cambio aplicado');
   };
 
   const updateQty = (uid: string, delta: number) => {
@@ -898,12 +939,6 @@ export default function POSPage() {
 
   const paymentTotal = payments.reduce((s, p) => s + Number(p.amount || 0), 0);
   const simpleProducts = products.filter(p => !p.category?.isCombo);
-  const simpleProductsByCategory = simpleProducts.reduce<Record<string, Product[]>>((acc, p) => {
-    const key = p.category?.name || 'Otros';
-    if (!acc[key]) acc[key] = [];
-    acc[key].push(p);
-    return acc;
-  }, {});
   if (!currentBranch) return <div className="flex h-64 items-center justify-center"><p className="text-cocoa-300">Selecciona un local</p></div>;
   if (loading) return <div className="flex h-64 items-center justify-center"><Loader2 size={32} className="animate-spin text-cocoa-500" /></div>;
 
@@ -1638,7 +1673,18 @@ export default function POSPage() {
 
               {comboLines.map(line => {
                 const selectedForLine = comboSelections[line.id] || [];
-                const draft = comboCustomDrafts[line.id] || { productId: '', extraPrice: '' };
+                const changeDraft = comboChangeDraft?.lineId === line.id ? comboChangeDraft : null;
+                const changeTarget = changeDraft ? selectedForLine.find(sel => sel.productId === changeDraft.productId) : undefined;
+                const changeTargetProduct = changeDraft && changeTarget ? getComboSelectionProduct(line, changeTarget) : undefined;
+                const changeKind = changeTarget ? getProductKind(changeTargetProduct || { name: changeTarget.productName }) : 'other';
+                const changeKindLabel = changeKind === 'sandwich' ? 'sánduche' : changeKind === 'beverage' ? 'bebida' : 'producto';
+                const changeCandidates = changeDraft && changeTarget ? getComboChangeCandidates(line, changeTarget) : [];
+                const changeCandidatesByCategory = changeCandidates.reduce<Record<string, Product[]>>((acc, prod) => {
+                  const key = prod.category?.name || 'Otros';
+                  if (!acc[key]) acc[key] = [];
+                  acc[key].push(prod);
+                  return acc;
+                }, {});
                 return (
                 <div key={line.id} className="space-y-2.5">
                   <div className="flex items-center gap-2">
@@ -1666,34 +1712,108 @@ export default function POSPage() {
                               +{formatCurrency(sel.extraPrice)}
                             </span>
                           )}
-                          {sel.breadOption && (
-                            <div className="ml-auto flex items-center gap-1">
-                              {(['PAN', 'FOCACCIA'] as BreadType[]).map(bt => (
-                                <button
-                                  key={bt}
-                                  type="button"
-                                  onClick={() => setComboSelectionBread(line.id, sel.productId, bt)}
-                                  className={`rounded-lg border px-2 py-1 text-[10px] font-semibold transition-colors ${
-                                    sel.breadType === bt
-                                      ? 'border-cocoa-600 bg-cocoa-600 text-milk-50'
-                                      : 'border-milk-200 bg-white text-cocoa-500 hover:bg-milk-100'
-                                  }`}
-                                >
-                                  {bt === 'PAN' ? 'Pan' : `Focaccia +$${FOCACCIA_EXTRA.toFixed(2)}`}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => removeComboSelection(line.id, sel.productId)}
-                            className={`rounded-full p-1 text-cocoa-300 hover:bg-red-50 hover:text-red-500 ${sel.breadOption ? '' : 'ml-auto'}`}
-                            title="Quitar selección"
-                          >
-                            <X size={13} />
-                          </button>
+                          <div className="ml-auto flex flex-wrap items-center gap-1">
+                            {sel.breadEligible && (
+                              <>
+                                {(['PAN', 'FOCACCIA'] as BreadType[]).map(bt => (
+                                  <button
+                                    key={bt}
+                                    type="button"
+                                    onClick={() => setComboSelectionBread(line.id, sel.productId, bt)}
+                                    className={`rounded-lg border px-2 py-1 text-[10px] font-semibold transition-colors ${
+                                      sel.breadType === bt
+                                        ? 'border-cocoa-600 bg-cocoa-600 text-milk-50'
+                                        : 'border-milk-200 bg-white text-cocoa-500 hover:bg-milk-100'
+                                    }`}
+                                  >
+                                    {bt === 'PAN' ? 'Pan' : `Focaccia +$${FOCACCIA_EXTRA.toFixed(2)}`}
+                                  </button>
+                                ))}
+                              </>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => openComboChange(line, sel)}
+                              className="rounded-lg border border-cocoa-200 bg-white px-2 py-1 text-[10px] font-semibold text-cocoa-600 hover:border-cocoa-400 hover:bg-cocoa-50 transition-colors"
+                              title="Cambiar por otro producto del mismo tipo"
+                            >
+                              Cambiar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => removeComboSelection(line.id, sel.productId)}
+                              className="rounded-full p-1 text-cocoa-300 hover:bg-red-50 hover:text-red-500"
+                              title="Quitar selección"
+                            >
+                              <X size={13} />
+                            </button>
+                          </div>
                         </div>
                       ))}
+                    </div>
+                  )}
+
+                  {changeDraft && changeTarget && (
+                    <div className="rounded-xl border-2 border-amber-300 bg-amber-50/70 p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs font-semibold text-amber-900">
+                          Cambiar <span className="font-bold">{changeTarget.productName}</span> por {changeKind === 'beverage' ? 'una' : 'un'} {changeKindLabel} simple
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setComboChangeDraft(null)}
+                          className="rounded-lg p-1 text-cocoa-400 hover:bg-white hover:text-cocoa-700"
+                          title="Cancelar cambio"
+                        >
+                          <X size={14} />
+                        </button>
+                      </div>
+                      <div className="flex flex-col sm:flex-row sm:items-end gap-2">
+                        <div className="flex-1 min-w-0">
+                          <label className="block text-[10px] font-semibold text-cocoa-500 mb-0.5">Nuevo {changeKindLabel}</label>
+                          <select
+                            className="input text-xs py-1.5 w-full"
+                            value={changeDraft.newProductId}
+                            onChange={e => setComboChangeDraft(prev => prev ? { ...prev, newProductId: e.target.value } : prev)}
+                          >
+                            <option value="">Elegir {changeKindLabel}...</option>
+                            {Object.entries(changeCandidatesByCategory).map(([catName, prods]) => (
+                              <optgroup key={catName} label={catName}>
+                                {prods.map(prod => (
+                                  <option key={prod.id} value={prod.id}>{prod.name} — {formatCurrency(Number(prod.price))}</option>
+                                ))}
+                              </optgroup>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="sm:w-32">
+                          <label className="block text-[10px] font-semibold text-cocoa-500 mb-0.5">Valor adicional ($)</label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            className="input text-xs py-1.5 w-full"
+                            value={changeDraft.extraPrice}
+                            onChange={e => setComboChangeDraft(prev => prev ? { ...prev, extraPrice: e.target.value } : prev)}
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => confirmComboChange(line)}
+                          disabled={!changeDraft.newProductId}
+                          className="btn-primary text-xs py-1.5 px-3 whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                          <CheckCircle size={13} /> Confirmar cambio
+                        </button>
+                      </div>
+                      {changeCandidates.length === 0 && (
+                        <p className="text-[10px] text-cocoa-400">
+                          No hay {changeKindLabel === 'sánduche' ? 'sánduches' : changeKindLabel === 'bebida' ? 'bebidas' : 'productos'} disponibles para cambiar.
+                        </p>
+                      )}
+                      <p className="text-[10px] text-cocoa-400">
+                        El producto original se reemplaza y no se envía a cocina. El valor adicional (0 por defecto) se suma al precio del combo.
+                      </p>
                     </div>
                   )}
 
@@ -1731,7 +1851,7 @@ export default function POSPage() {
                                   </span>
                                   <span className={`text-sm font-medium ${isSelected ? 'text-cocoa-900' : 'text-cocoa-600'}`}>
                                     {opt.name}
-                                    {opt.breadOption && (
+                                    {supportsBreadChoice(opt) && (
                                       <span className="block text-[9px] font-semibold text-amber-600">Pan / Focaccia +${FOCACCIA_EXTRA.toFixed(2)}</span>
                                     )}
                                   </span>
@@ -1752,46 +1872,6 @@ export default function POSPage() {
                         No hay productos disponibles en esta categoría
                       </p>
                     )}
-                  </div>
-
-                  {/* Cambio por un producto simple con valor adicional manual */}
-                  <div className="rounded-xl border border-dashed border-cocoa-200 bg-milk-50/60 p-3 space-y-2">
-                    <p className="text-[11px] font-semibold text-cocoa-500 uppercase tracking-wide">Cambiar por otro producto simple (bebida o sánduche)</p>
-                    <div className="flex flex-col sm:flex-row gap-2">
-                      <select
-                        className="input text-xs py-1.5 flex-1"
-                        value={draft.productId}
-                        onChange={e => setComboCustomDrafts(prev => ({ ...prev, [line.id]: { ...draft, productId: e.target.value } }))}
-                      >
-                        <option value="">Elegir producto simple...</option>
-                        {Object.entries(simpleProductsByCategory).map(([catName, prods]) => (
-                          <optgroup key={catName} label={catName}>
-                            {prods.map(prod => (
-                              <option key={prod.id} value={prod.id}>{prod.name} — {formatCurrency(Number(prod.price))}</option>
-                            ))}
-                          </optgroup>
-                        ))}
-                      </select>
-                      <input
-                        type="number"
-                        min="0"
-                        step="0.01"
-                        placeholder="Valor adicional $"
-                        className="input text-xs py-1.5 sm:w-32"
-                        value={draft.extraPrice}
-                        onChange={e => setComboCustomDrafts(prev => ({ ...prev, [line.id]: { ...draft, extraPrice: e.target.value } }))}
-                      />
-                      <button
-                        type="button"
-                        onClick={() => addCustomComboSelection(line)}
-                        className="btn-secondary text-xs py-1.5 px-3 whitespace-nowrap"
-                      >
-                        <Plus size={13} /> Agregar cambio
-                      </button>
-                    </div>
-                    <p className="text-[10px] text-cocoa-300">
-                      El valor adicional se suma al precio del combo y se muestra en cocina, ticket y factura.
-                    </p>
                   </div>
                 </div>
               );})}

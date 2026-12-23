@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useBranch } from '@/contexts/BranchContext';
 import { api } from '@/services/api';
-import { getBreadLabel } from '@/lib/utils';
+import { getBreadLabel, supportsBreadChoice } from '@/lib/utils';
 import toast from 'react-hot-toast';
 import { Clock, ChefHat, Loader2, CheckCircle, BellRing, Pencil, Trash2, Minus, Plus, Layers, X } from 'lucide-react';
 import type { KitchenSend, KitchenSendItem, ComboLine, ComboProduct, ApiResponse, BreadType } from '@/types';
@@ -12,7 +12,6 @@ interface EditComboSelection {
   extraPrice: number;
   isCustom: boolean;
   breadType: BreadType | null;
-  breadOption: boolean;
 }
 
 /**
@@ -308,14 +307,12 @@ export default function KitchenPage() {
           res.data.forEach(line => {
             const existing = (item.comboItems || []).filter(c => c.lineLabel === line.label);
             init[line.id] = existing.map(c => {
-              const option = line.comboLineProducts?.find(clp => clp.productId === c.productId)?.product;
               return {
                 productId: c.productId,
                 productName: c.productName,
                 extraPrice: Number(c.extraPrice || 0),
-                isCustom: Boolean(c.isCustom) || !option,
+                isCustom: Boolean(c.isCustom) || !line.comboLineProducts?.some(clp => clp.productId === c.productId),
                 breadType: (c.breadType as BreadType | null) ?? null,
-                breadOption: Boolean(option?.breadOption) || Boolean(c.breadType),
               };
             });
           });
@@ -347,8 +344,7 @@ export default function KitchenPage() {
             productName: product.name,
             extraPrice: 0,
             isCustom: false,
-            breadType: product.breadOption ? 'PAN' : null,
-            breadOption: Boolean(product.breadOption),
+            breadType: supportsBreadChoice(product) ? 'PAN' : null,
           },
         ],
       };
