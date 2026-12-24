@@ -66,15 +66,27 @@ export function getProductKind(product: {
 }): ProductKind {
   const category = product.category;
   if (category?.isCombo) return 'other';
-  const productText = normalizeText(`${product.name || ''} ${product.description || ''}`);
-  if (SANDWICH_WORD.test(productText)) return 'sandwich';
-  if (BEVERAGE_WORD.test(productText)) return 'beverage';
+
+  // 1) Nombre de la categoría: es la señal más explícita (ej: "Sanduche $5", "Bebidas")
   const categoryName = normalizeText(category?.name || '');
   if (SANDWICH_WORD.test(categoryName)) return 'sandwich';
   if (BEVERAGE_WORD.test(categoryName)) return 'beverage';
+
+  // 2) Nombre del producto
+  const productName = normalizeText(product.name || '');
+  if (SANDWICH_WORD.test(productName)) return 'sandwich';
+  if (BEVERAGE_WORD.test(productName)) return 'beverage';
+
+  // 3) Descripción de la categoría (ej: "Sándwiches especiales")
   const categoryDescription = normalizeText(category?.description || '');
   if (SANDWICH_WORD.test(categoryDescription)) return 'sandwich';
   if (BEVERAGE_WORD.test(categoryDescription)) return 'beverage';
+
+  // 4) Descripción del producto como último recurso
+  const productDescription = normalizeText(product.description || '');
+  if (SANDWICH_WORD.test(productDescription)) return 'sandwich';
+  if (BEVERAGE_WORD.test(productDescription)) return 'beverage';
+
   return 'other';
 }
 
