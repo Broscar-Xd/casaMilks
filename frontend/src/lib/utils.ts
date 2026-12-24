@@ -50,13 +50,14 @@ const normalizeText = (value?: string | null) =>
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase();
 
-const SANDWICH_WORD = /\bsanduches?\b|\bsandwich(?:es)?\b/;
-const BEVERAGE_WORD = /\bbebidas?\b/;
-const NO_BREAD_HINT = /bebida|refresco|gaseosa|jugo|batido|malteada|milkshake|caf[eé]|t[eé]\b|agua|cerveza|c[oó]ctel|coctel|vino|extra|complemento|adicional|postre|helado|papas|snack/i;
+const SANDWICH_WORD = /\bsanduches?\b|\bsanguch(?:e|es)\b|\bsandwich(?:es)?\b/;
+const BEVERAGE_WORD = /\b(?:bebidas?|limonadas?|jugos?|refrescos?|gaseosas?|aguas?|cervezas?|cafes?|tes?|batidos?|malteadas?|milkshakes?|cocteles?|vinos?|sodas?|colas?|energizantes?|smoothies?|frappes?)\b/;
 
 /**
- * Clasifica un producto por las palabras Sanduche/Sanduches y Bebida/Bebidas
- * (en el nombre/descripción del producto o de su categoría).
+ * Clasifica un producto por las palabras Sanduche/Sanduches (o Sandwich) y
+ * Bebida/Bebidas/Limonada/Jugo/etc. Se evalúa primero el producto y luego su
+ * categoría; así una bebida no se confunde con un sánduche por la descripción
+ * de la categoría.
  */
 export function getProductKind(product: {
   name?: string;
@@ -65,33 +66,30 @@ export function getProductKind(product: {
 }): ProductKind {
   const category = product.category;
   if (category?.isCombo) return 'other';
-  const categoryText = normalizeText(`${category?.name || ''} ${category?.description || ''}`);
-  if (SANDWICH_WORD.test(categoryText)) return 'sandwich';
-  if (BEVERAGE_WORD.test(categoryText)) return 'beverage';
   const productText = normalizeText(`${product.name || ''} ${product.description || ''}`);
   if (SANDWICH_WORD.test(productText)) return 'sandwich';
   if (BEVERAGE_WORD.test(productText)) return 'beverage';
+  const categoryName = normalizeText(category?.name || '');
+  if (SANDWICH_WORD.test(categoryName)) return 'sandwich';
+  if (BEVERAGE_WORD.test(categoryName)) return 'beverage';
+  const categoryDescription = normalizeText(category?.description || '');
+  if (SANDWICH_WORD.test(categoryDescription)) return 'sandwich';
+  if (BEVERAGE_WORD.test(categoryDescription)) return 'beverage';
   return 'other';
 }
 
 /**
  * Indica si un producto debe mostrar la elección Pan / Focaccia (+$1).
- * Está activo siempre por defecto (sin configuración del admin): se aplica a
- * sánduches y se excluye automáticamente bebidas, extras y postres.
+ * Solo aplica a sánduches/sanduches/sandwich (singular o plural); bebidas,
+ * extras y cualquier otro producto quedan excluidos automáticamente.
  */
 export function supportsBreadChoice(product: {
   name?: string;
   description?: string | null;
   category?: { name?: string; description?: string | null; isCombo?: boolean } | null;
 }): boolean {
-  const category = product.category;
-  if (category?.isCombo) return false;
-  const kind = getProductKind(product);
-  if (kind === 'sandwich') return true;
-  if (kind === 'beverage') return false;
-  const all = normalizeText(`${product.name || ''} ${product.description || ''} ${category?.name || ''} ${category?.description || ''}`);
-  if (NO_BREAD_HINT.test(all)) return false;
-  return true;
+  if (product.category?.isCombo) return false;
+  return getProductKind(product) === 'sandwich';
 }
 
 export function getBreadLabel(type?: string | null): string {
